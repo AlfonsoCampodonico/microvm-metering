@@ -1,0 +1,194 @@
+{{- $fc := has "firecracker" .Values.agent.runtimes }}
+{{- $ch := has "cloud-hypervisor" .Values.agent.runtimes }}
+{{- if not (or $fc $ch) }}
+{{- fail "agent.runtimes needs firecracker and/or cloud-hypervisor" }}
+{{- end }}
+{{- $run := trimSuffix "/" .Values.agent.runDir }}
+{{- range $name, $p := dict "agent.eventSocket" .Values.agent.eventSocket "agent.identityDir" .Values.agent.identityDir "agent.cloudHypervisor.eventsDir" (ternary .Values.agent.cloudHypervisor.eventsDir "" $ch) }}
+{{- if and $p (not (hasPrefix (printf "%s/" $run) $p)) }}
+{{- fail (printf "%s (%s) must be under agent.runDir (%s)" $name $p $run) }}
+{{- end }}
+{{- end }}
+{{- $prices := include "mvmeter.priceModelConfigMap" . }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "mvmeter.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "mvmeter.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "mvmeter.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if .Values.exporter.priceModel }}
+        checksum/prices: {{ toJson .Values.exporter.priceModel | sha256sum }}
+        {{- end }}
+        {{- if and .Values.podScrapeAnnotations .Values.exporter.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.exporter.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "mvmeter.fullname" . }}
+      automountServiceAccountToken: false
+      # VMM pids listed in cgroup.procs are host pids; tap discovery reads
+      # their /proc entries.
+      hostPID: true
+      hostNetwork: {{ .Values.hostNetwork }}
+      {{- if .Values.hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: agent
+          image: {{ include "mvmeter.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/mvmeter-agent]
+          args:
+            - --runtimes={{ join "," .Values.agent.runtimes }}
+            {{- if $fc }}
+            - --cgroup-root={{ include "mvmeter.cgroupMount" .Values.agent.firecracker.cgroupRoot }}
+            {{- end }}
+            {{- if $ch }}
+            - --ch-cgroup-root={{ include "mvmeter.cgroupMount" .Values.agent.cloudHypervisor.cgroupRoot }}
+            - --ch-events-dir={{ .Values.agent.cloudHypervisor.eventsDir }}
+            {{- end }}
+            - --event-socket={{ .Values.agent.eventSocket | default "none" }}
+            {{- with .Values.agent.identityDir }}
+            - --identity-dir={{ . }}
+            {{- end }}
+            - --ledger={{ include "mvmeter.ledger" . }}
+            - --node=$(NODE_NAME)
+            {{- range .Values.agent.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            {{- toYaml .Values.agent.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.agent.resources | nindent 12 }}
+          volumeMounts:
+            {{- if $fc }}
+            - name: cgroup-firecracker
+              mountPath: {{ include "mvmeter.cgroupMount" .Values.agent.firecracker.cgroupRoot }}
+            {{- end }}
+            {{- if $ch }}
+            - name: cgroup-cloud-hypervisor
+              mountPath: {{ include "mvmeter.cgroupMount" .Values.agent.cloudHypervisor.cgroupRoot }}
+            {{- end }}
+            - name: run
+              mountPath: {{ $run }}
+            - name: data
+              mountPath: {{ .Values.agent.dataDir }}
+            {{- if .Values.agent.mountNetns }}
+            - name: netns
+              mountPath: /var/run/netns
+              # Namespaces the orchestrator creates after the agent started.
+              mountPropagation: HostToContainer
+              readOnly: true
+            {{- end }}
+        {{- if .Values.exporter.enabled }}
+        - name: exporter
+          image: {{ include "mvmeter.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/mvmeter]
+          args:
+            - --ledger={{ include "mvmeter.ledger" . }}
+            {{- if $prices }}
+            - --rates=/etc/mvmeter/price-model.json
+            {{- end }}
+            - serve
+            - --listen=0.0.0.0:{{ .Values.exporter.port }}
+            - --labels={{ .Values.exporter.labels }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.exporter.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 30
+          securityContext:
+            {{- toYaml .Values.exporter.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.exporter.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.agent.dataDir }}
+            {{- if $prices }}
+            - name: prices
+              mountPath: /etc/mvmeter
+              readOnly: true
+            {{- end }}
+        {{- end }}
+      volumes:
+        {{- if $fc }}
+        - name: cgroup-firecracker
+          hostPath:
+            path: {{ .Values.agent.firecracker.cgroupRoot }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if $ch }}
+        - name: cgroup-cloud-hypervisor
+          hostPath:
+            path: {{ .Values.agent.cloudHypervisor.cgroupRoot }}
+            type: DirectoryOrCreate
+        {{- end }}
+        - name: run
+          hostPath:
+            path: {{ $run }}
+            type: DirectoryOrCreate
+        - name: data
+          hostPath:
+            path: {{ .Values.agent.dataDir }}
+            type: DirectoryOrCreate
+        {{- if .Values.agent.mountNetns }}
+        - name: netns
+          hostPath:
+            path: /var/run/netns
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if $prices }}
+        - name: prices
+          configMap:
+            name: {{ $prices }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

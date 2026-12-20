@@ -1,0 +1,10 @@
+apiVersion: v2
+name: mvmeter
+description: Per-node microVM usage metering (mvmeter-agent) with a Prometheus /metrics endpoint
+type: application
+version: 0.1.0
+appVersion: "0.0.1"
+home: https://github.com/AlfonsoCampodonico/microvm-metering
+sources:
+  - https://github.com/AlfonsoCampodonico/microvm-metering
+keywords: [firecracker, cloud-hypervisor, microvm, metering, cgroup]

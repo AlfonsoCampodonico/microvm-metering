@@ -1,0 +1,12 @@
+{{- if and .Values.exporter.priceModel (not .Values.exporter.existingPriceModelConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mvmeter.fullname" . }}-prices
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+data:
+  price-model.json: |
+    {{- toPrettyJson .Values.exporter.priceModel | nindent 4 }}
+{{- end }}

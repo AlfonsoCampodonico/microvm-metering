@@ -1,0 +1,22 @@
+mvmeter-agent runs on every matching node and appends intervals to
+{{ include "mvmeter.ledger" . }} on the host.
+
+Orchestrators on the node use these host paths:
+{{- if has "firecracker" .Values.agent.runtimes }}
+  Firecracker cgroup root (jailer --parent-cgroup): {{ .Values.agent.firecracker.cgroupRoot }}
+{{- end }}
+{{- if has "cloud-hypervisor" .Values.agent.runtimes }}
+  Cloud Hypervisor cgroup root: {{ .Values.agent.cloudHypervisor.cgroupRoot }}
+  Cloud Hypervisor --event-monitor dir: {{ .Values.agent.cloudHypervisor.eventsDir }}
+{{- end }}
+{{- with .Values.agent.identityDir }}
+  Identity sidecars: {{ . }}/<sandbox_id>.json
+{{- end }}
+{{- with .Values.agent.eventSocket }}
+  Event socket: {{ . }}
+{{- end }}
+{{- if .Values.exporter.enabled }}
+
+Metrics: http://<node>:{{ .Values.exporter.port }}/metrics
+  kubectl -n {{ .Release.Namespace }} get --raw "/api/v1/namespaces/{{ .Release.Namespace }}/pods/$(kubectl -n {{ .Release.Namespace }} get pod -l app.kubernetes.io/instance={{ .Release.Name }} -o jsonpath='{.items[0].metadata.name}'):{{ .Values.exporter.port }}/proxy/metrics"
+{{- end }}

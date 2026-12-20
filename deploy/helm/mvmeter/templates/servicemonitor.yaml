@@ -1,0 +1,42 @@
+{{- if and .Values.serviceMonitor.enabled .Values.exporter.enabled }}
+{{- if not .Values.service.enabled }}
+{{- fail "serviceMonitor.enabled needs service.enabled" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "mvmeter.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "mvmeter.selectorLabels" . | nindent 6 }}
+  namespaceSelector:
+    matchNames: [{{ .Release.Namespace }}]
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+      # Series already carry node/tenant labels from the ledger; keep them.
+      honorLabels: true
+      {{- if or .Values.serviceMonitor.instanceFromNodeName .Values.serviceMonitor.relabelings }}
+      relabelings:
+        {{- if .Values.serviceMonitor.instanceFromNodeName }}
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: instance
+        {{- end }}
+        {{- with .Values.serviceMonitor.relabelings }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.serviceMonitor.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

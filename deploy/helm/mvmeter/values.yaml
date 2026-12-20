@@ -1,0 +1,103 @@
+image:
+  repository: ghcr.io/alfonsocampodonico/mvmeter
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+agent:
+  # Runtimes to watch: firecracker, cloud-hypervisor.
+  runtimes: [firecracker]
+  # Host paths. Each cgroup root is created on the node if missing (an empty
+  # cgroup), so the agent can start before the first VM.
+  firecracker:
+    cgroupRoot: /sys/fs/cgroup/firecracker
+  cloudHypervisor:
+    cgroupRoot: /sys/fs/cgroup/cloud-hypervisor
+    eventsDir: /run/mvmeter/cloud-hypervisor
+  # Host directory shared with the orchestrator: event socket, identity
+  # sidecars and Cloud Hypervisor event files live under it.
+  runDir: /run/mvmeter
+  # Orchestrator-pushed events (pause/resume/snapshot). Empty turns it off.
+  eventSocket: /run/mvmeter/events.sock
+  # Identity sidecars (<sandbox_id>.json). Empty turns them off.
+  identityDir: /run/mvmeter/identity
+  # Host directory holding the interval ledger. SQLite in WAL mode keeps
+  # -wal and -shm files beside it, so both containers mount it writable.
+  dataDir: /var/lib/mvmeter
+  ledgerFile: intervals.db
+  # Mount the host's /var/run/netns so taps in per-VM namespaces (jailer
+  # --netns) can be read.
+  mountNetns: true
+  extraArgs: []
+  # setns into VM network namespaces, reset memory.peak, and read /proc of
+  # processes owned by other users need root with broad capabilities.
+  # Tighten with capabilities (SYS_ADMIN, SYS_PTRACE, DAC_READ_SEARCH) if your
+  # policy forbids privileged pods.
+  securityContext:
+    privileged: true
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+
+exporter:
+  enabled: true
+  port: 9464
+  # Metric labels: tenant, session, task, sandbox, node, runtime, state,
+  # label:<key>. session/task/sandbox create one series per value.
+  labels: tenant,node,state
+  # Price model JSON (see examples/price-model.json). Empty uses the built-in
+  # illustrative prices.
+  priceModel: {}
+  # Or name an existing ConfigMap with a price-model.json key.
+  existingPriceModelConfigMap: ""
+  # Same uid as the agent: SQLite readers write the -shm file the agent
+  # created. No capabilities, read-only root filesystem.
+  securityContext:
+    runAsUser: 0
+    runAsGroup: 0
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities: {drop: [ALL]}
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 256Mi}
+
+# Host network shows the host's /sys/class/net (taps in the host namespace)
+# and puts /metrics on <node IP>:<exporter.port>.
+hostNetwork: true
+
+service:
+  # Headless: one endpoint per node, scraped individually.
+  enabled: true
+  annotations: {}
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+  # Set the instance label to the node name instead of <node IP>:<port>.
+  instanceFromNodeName: true
+  relabelings: []
+  metricRelabelings: []
+
+# prometheus.io/scrape annotations on the pods, for annotation-based scrape
+# configs (no prometheus-operator).
+podScrapeAnnotations: false
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+# Limit to nodes that run microVMs, e.g. {"node.kubernetes.io/kvm": "true"}.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+terminationGracePeriodSeconds: 30
