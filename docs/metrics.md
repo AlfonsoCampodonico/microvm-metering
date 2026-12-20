@@ -19,7 +19,7 @@ mvmeter export --format prometheus > /var/lib/node_exporter/mvmeter.prom.$$ \
 ```
 
 `serve` answers `GET /metrics` and `GET /healthz`. It speaks plain HTTP; put
-TLS or auth in front of it if you need them.
+TLS or auth in front of it (or use a NetworkPolicy) if you need them.
 
 ## OpenTelemetry
 
@@ -27,9 +27,29 @@ TLS or auth in front of it if you need them.
 # Print an OTLP/HTTP JSON ExportMetricsServiceRequest
 mvmeter export --format otlp-json
 
-# Push it to a collector (plain http only)
-mvmeter export --endpoint http://otel-collector:4318/v1/metrics --service-name mvmeter
+# Push it to a collector over http or https
+mvmeter export --endpoint https://otel-collector:4318/v1/metrics --service-name mvmeter
+
+# Private CA, mutual TLS and auth headers
+mvmeter export --endpoint https://otel-collector.observability:4318/v1/metrics \
+  --ca-cert /etc/mvmeter/ca.pem \
+  --client-cert /etc/mvmeter/tls.crt --client-key /etc/mvmeter/tls.key \
+  --headers "authorization=Bearer%20$TOKEN"
 ```
+
+The push options also read the standard OpenTelemetry variables, so a
+Kubernetes CronJob can be configured with env vars and a mounted Secret:
+
+| Flag | Environment variable |
+| --- | --- |
+| `--endpoint` | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` |
+| `--headers` | `OTEL_EXPORTER_OTLP_HEADERS` (`k=v,k2=v2`, values percent-encoded) |
+| `--ca-cert` | `OTEL_EXPORTER_OTLP_CERTIFICATE` |
+| `--client-cert` / `--client-key` | `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` / `OTEL_EXPORTER_OTLP_CLIENT_KEY` |
+
+Without `--ca-cert`, https trusts the bundled Mozilla web PKI roots, not the
+system store. `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honored. When an
+endpoint is set, by flag or by env var, `export` pushes rather than prints.
 
 Run the push from cron or a Kubernetes CronJob. Counters are cumulative
 (`aggregationTemporality: 2`) with `startTimeUnixNano` at the first interval

@@ -13,3 +13,4 @@ mvmeter-export.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+ureq.workspace = true

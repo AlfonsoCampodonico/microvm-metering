@@ -1,9 +1,10 @@
-//! Just enough HTTP/1.1 for a `/metrics` endpoint and an OTLP push, with no
-//! dependencies. Plain HTTP only: put TLS in a sidecar or collector.
+//! A dependency-free HTTP/1.1 `/metrics` endpoint, and an OTLP/HTTP push
+//! client over http or https.
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream, ToSocketAddrs},
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -61,48 +62,115 @@ fn read_request_path(stream: &TcpStream) -> anyhow::Result<String> {
     Ok(path.split('?').next().unwrap_or("/").to_string())
 }
 
-/// POST `body` as JSON to an `http://host[:port][/path]` URL. Returns the
-/// status code; errors on anything other than 2xx.
-pub fn post_json(url: &str, body: &str) -> anyhow::Result<u16> {
-    let rest = match url.strip_prefix("http://") {
-        Some(r) => r,
-        None if url.starts_with("https://") => {
-            bail!("https is not supported; push to a local collector over http")
+/// Where and how to push OTLP/HTTP JSON.
+#[derive(Debug, Default, Clone)]
+pub struct PushOptions {
+    /// `http://` or `https://` URL, usually ending in `/v1/metrics`.
+    pub endpoint: String,
+    /// Extra request headers, e.g. an API key for a hosted backend.
+    pub headers: Vec<(String, String)>,
+    /// PEM bundle of CAs to trust instead of the built-in web PKI roots.
+    pub ca_cert: Option<PathBuf>,
+    /// PEM client certificate chain and key, for mutual TLS.
+    pub client_cert: Option<(PathBuf, PathBuf)>,
+    pub timeout: Duration,
+}
+
+/// Parse `k=v,k2=v2`, the format of `OTEL_EXPORTER_OTLP_HEADERS`. Values may
+/// be percent-encoded per the OpenTelemetry spec.
+pub fn parse_headers(s: &str) -> anyhow::Result<Vec<(String, String)>> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p
+                .split_once('=')
+                .with_context(|| format!("header {p:?} is not key=value"))?;
+            Ok((k.trim().to_string(), percent_decode(v.trim())))
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
         }
-        None => bail!("endpoint must start with http://"),
-    };
-    let (hostport, path) = match rest.find('/') {
-        Some(n) => (&rest[..n], &rest[n..]),
-        None => (rest, "/"),
-    };
-    let addr = if hostport.contains(':') {
-        hostport.to_string()
-    } else {
-        format!("{hostport}:80")
-    };
-    let sock = addr
-        .to_socket_addrs()
-        .with_context(|| format!("resolving {addr}"))?
-        .next()
-        .with_context(|| format!("no address for {addr}"))?;
-    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(10))
-        .with_context(|| format!("connecting to {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp)?;
-    let status: u16 = resp
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .context("malformed HTTP response")?;
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// POST `body` as JSON. Returns the status code; errors on anything other
+/// than 2xx. Honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`.
+pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
+    use ureq::tls::{parse_pem, ClientCert, PemItem, RootCerts, TlsConfig};
+
+    let url = &opts.endpoint;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        bail!("endpoint must start with http:// or https://");
+    }
+    let mut tls = TlsConfig::builder();
+    if let Some(path) = &opts.ca_cert {
+        let pem = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let certs = parse_pem(&pem)
+            .filter_map(|item| match item {
+                Ok(PemItem::Certificate(c)) => Some(Ok(c)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("parsing {}", path.display()))?;
+        if certs.is_empty() {
+            bail!("no certificates in {}", path.display());
+        }
+        tls = tls.root_certs(RootCerts::new_with_certs(&certs));
+    }
+    if let Some((cert_path, key_path)) = &opts.client_cert {
+        let cert_pem =
+            std::fs::read(cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+        let key_pem =
+            std::fs::read(key_path).with_context(|| format!("reading {}", key_path.display()))?;
+        let mut chain = Vec::new();
+        for item in parse_pem(&cert_pem) {
+            if let PemItem::Certificate(c) =
+                item.with_context(|| format!("parsing {}", cert_path.display()))?
+            {
+                chain.push(c);
+            }
+        }
+        let key = ureq::tls::PrivateKey::from_pem(&key_pem)
+            .with_context(|| format!("parsing {}", key_path.display()))?;
+        tls = tls.client_cert(Some(ClientCert::new_with_certs(&chain, key)));
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls.build())
+        .timeout_global(Some(opts.timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    for (k, v) in &opts.headers {
+        req = req.header(k, v);
+    }
+    let mut resp = req
+        .send(body)
+        .with_context(|| format!("posting to {url}"))?;
+    let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("").trim();
-        bail!("collector answered {status}: {body}");
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        bail!("collector answered {status}: {}", text.trim());
     }
     Ok(status)
 }
@@ -110,7 +178,7 @@ pub fn post_json(url: &str, body: &str) -> anyhow::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::{io::Read, thread};
 
     #[test]
     fn serves_metrics_and_posts_json() {
@@ -136,13 +204,35 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
-            let req = String::from_utf8_lossy(&buf);
-            assert!(req.starts_with("POST /v1/metrics HTTP/1.1"));
+            let req = String::from_utf8_lossy(&buf).to_lowercase();
+            assert!(req.starts_with("post /v1/metrics http/1.1"));
+            assert!(req.contains("x-api-key: k"));
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .unwrap();
         });
-        let code = post_json(&format!("http://{paddr}/v1/metrics"), "{}").unwrap();
-        assert_eq!(code, 200);
-        assert!(post_json("https://x/v1/metrics", "{}").is_err());
+        let opts = PushOptions {
+            endpoint: format!("http://{paddr}/v1/metrics"),
+            headers: vec![("x-api-key".into(), "k".into())],
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        assert_eq!(post_json(&opts, "{}").unwrap(), 200);
+        let bad = PushOptions {
+            endpoint: "ftp://x".into(),
+            ..opts
+        };
+        assert!(post_json(&bad, "{}").is_err());
+    }
+
+    #[test]
+    fn parses_otel_headers() {
+        assert_eq!(
+            parse_headers("api-key=abc%3D%3D, x-team = infra").unwrap(),
+            vec![
+                ("api-key".to_string(), "abc==".to_string()),
+                ("x-team".to_string(), "infra".to_string())
+            ]
+        );
+        assert!(parse_headers("novalue").is_err());
     }
 }

@@ -59,10 +59,12 @@ enum Cmd {
         format: Format,
         #[command(flatten)]
         dims: Dims,
-        /// OTLP/HTTP endpoint to POST to, e.g.
-        /// http://otel-collector:4318/v1/metrics. Implies --format otlp-json.
-        #[arg(long)]
+        /// OTLP/HTTP endpoint to POST to (http or https), e.g.
+        /// https://otel-collector:4318/v1/metrics. Implies --format otlp-json.
+        #[arg(long, env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")]
         endpoint: Option<String>,
+        #[command(flatten)]
+        push: PushArgs,
         /// service.name resource attribute for OTLP.
         #[arg(long, default_value = "mvmeter")]
         service_name: String,
@@ -74,6 +76,30 @@ enum Cmd {
         #[command(flatten)]
         dims: Dims,
     },
+}
+
+#[derive(clap::Args)]
+struct PushArgs {
+    /// Request headers for the push, as key=value,key2=value2 (values may be
+    /// percent-encoded).
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_HEADERS", hide_env_values = true)]
+    headers: Option<String>,
+    /// PEM bundle of CAs to trust instead of the built-in web roots.
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_CERTIFICATE")]
+    ca_cert: Option<PathBuf>,
+    /// PEM client certificate for mutual TLS (needs --client-key).
+    #[arg(
+        long,
+        env = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        requires = "client_key"
+    )]
+    client_cert: Option<PathBuf>,
+    /// PEM private key for --client-cert.
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_CLIENT_KEY", requires = "client_cert")]
+    client_key: Option<PathBuf>,
+    /// Push timeout in seconds.
+    #[arg(long, default_value_t = 30)]
+    timeout_secs: u64,
 }
 
 #[derive(clap::Args)]
@@ -161,13 +187,24 @@ fn main() -> anyhow::Result<()> {
             format,
             dims,
             endpoint,
+            push,
             service_name,
         } => {
             let snap = aggregate(&intervals, &costs, &dims.dims.0, &model.currency);
             match (format, endpoint) {
                 (_, Some(url)) => {
                     let body = otlp::request(&snap, now_ms(), service_name).to_string();
-                    let code = http::post_json(url, &body)?;
+                    let opts = http::PushOptions {
+                        endpoint: url.clone(),
+                        headers: match &push.headers {
+                            Some(h) => http::parse_headers(h)?,
+                            None => vec![],
+                        },
+                        ca_cert: push.ca_cert.clone(),
+                        client_cert: push.client_cert.clone().zip(push.client_key.clone()),
+                        timeout: std::time::Duration::from_secs(push.timeout_secs),
+                    };
+                    let code = http::post_json(&opts, &body)?;
                     eprintln!(
                         "mvmeter: pushed {} series to {url} ({code})",
                         snap.points.len()

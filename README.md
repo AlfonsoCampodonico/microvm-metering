@@ -103,7 +103,7 @@ To get the numbers into your monitoring stack:
 
 ```bash
 mvmeter serve --listen 0.0.0.0:9464 --labels tenant,node,state     # Prometheus scrape
-mvmeter export --endpoint http://otel-collector:4318/v1/metrics    # OTLP/HTTP push
+mvmeter export --endpoint https://otel-collector:4318/v1/metrics   # OTLP/HTTP push
 ```
 
 See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
