@@ -5,6 +5,13 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
+## [0.1.1] - 2026-12-20
+
+### Changed
+
+- `mvmeter-store`: SQLite ledgers now use rusqlite 0.40 (bundled SQLite).
+  The ledger format is unchanged; existing ledgers open as before.
+
 ## [0.1.0] - 2026-12-20
 
 First release. Everything below is tested against fake and real cgroup v2, a
@@ -80,4 +87,5 @@ RuntimeClass.
   model tokens and ledger health.
 - kind end-to-end script `deploy/e2e/kind-e2e.sh`.
 
+[0.1.1]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.1.1
 [0.1.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.1.0
