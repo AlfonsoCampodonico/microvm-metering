@@ -13,6 +13,7 @@
 
 pub mod aggregate;
 pub mod cloudevents;
+pub mod genai;
 pub mod otlp;
 pub mod prometheus;
 
