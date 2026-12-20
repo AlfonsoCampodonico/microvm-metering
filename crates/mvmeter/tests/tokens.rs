@@ -87,3 +87,71 @@ fn spans_need_a_session_grouping() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn export_prints_token_metrics_and_events() {
+    let (out, _) = mvmeter(&["export", "--labels", "tenant,session"]);
+    assert!(out.contains(
+        r#"mvmeter_model_calls_total{tenant="acme",session="sess-agent-42",model="example-large"} 4"#
+    ));
+    let (out, _) = mvmeter(&["export", "--format", "cloudevents"]);
+    let tokens: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &serde_json::Value| e["type"] == "mvmeter.model.usage.v1")
+        .collect();
+    assert_eq!(tokens.len(), 7);
+    let total: f64 = tokens
+        .iter()
+        .map(|e| e["data"]["cost"]["total"].as_f64().unwrap())
+        .sum();
+    assert!((total - 0.35945).abs() < 1e-9);
+}
+
+#[test]
+fn serve_follows_the_span_file() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let spans = dir.path().join("spans.jsonl");
+    std::fs::write(&spans, "").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mvmeter"))
+        .arg("--ledger")
+        .arg(example("intervals.jsonl"))
+        .arg("--rates")
+        .arg(example("price-model.json"))
+        .arg("--spans")
+        .arg(&spans)
+        .args(["serve", "--no-fleet-api", "--labels", "session", "--listen"])
+        .arg(format!("127.0.0.1:{port}"))
+        .spawn()
+        .unwrap();
+    let scrape = || -> String {
+        for _ in 0..100 {
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let mut body = String::new();
+                s.read_to_string(&mut body).unwrap();
+                return body;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("serve did not start");
+    };
+    assert!(!scrape().contains("mvmeter_model_calls_total"));
+    std::fs::copy(example("spans.jsonl"), &spans).unwrap();
+    let body = scrape();
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert!(
+        body.contains(
+            r#"mvmeter_model_calls_total{session="sess-agent-42",model="example-large"} 4"#
+        ),
+        "{body}"
+    );
+}

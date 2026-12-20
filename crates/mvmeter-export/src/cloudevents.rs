@@ -8,12 +8,15 @@
 //!
 //! The schema is documented in `docs/cloudevents.md`; keep the two in step.
 
-use mvmeter_core::{CostRecord, UsageInterval};
+use mvmeter_core::{CostRecord, TokenCost, TokenUsage, UsageInterval};
 use serde_json::{json, Map, Value};
 
 /// CloudEvents `type` of a usage interval event. The trailing version
 /// changes only on a breaking change to `data`; new fields are additive.
 pub const EVENT_TYPE: &str = "mvmeter.sandbox.usage.v1";
+
+/// CloudEvents `type` of a model call's token usage.
+pub const TOKEN_EVENT_TYPE: &str = "mvmeter.model.usage.v1";
 
 /// `Content-Type` for one structured event.
 pub const CONTENT_TYPE: &str = "application/cloudevents+json";
@@ -62,6 +65,53 @@ pub fn events(intervals: &[UsageInterval], costs: &[CostRecord], opts: &Options)
         .zip(costs)
         .map(|(i, c)| event(i, c, opts))
         .collect()
+}
+
+/// Build one CloudEvent for a priced model call (see
+/// `mvmeter_export::genai`). The `source` is `<source>/tokens` and the `id`
+/// is `<trace_id>/<span_id>`, so a receiver that deduplicates on
+/// `(source, id)` counts each call once.
+pub fn token_event(
+    u: &TokenUsage,
+    c: &TokenCost,
+    source: &str,
+    currency: &str,
+    subject: Option<String>,
+) -> Value {
+    let subject = subject
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| UNATTRIBUTED.to_string());
+    json!({
+        "specversion": "1.0",
+        "type": TOKEN_EVENT_TYPE,
+        "source": format!("{}/tokens", source.trim_end_matches('/')),
+        "id": u.id,
+        "subject": subject,
+        "time": rfc3339(u.end_ms),
+        "datacontenttype": "application/json",
+        "data": {
+            "identity": u.identity,
+            "provider": u.provider,
+            "model": u.model,
+            "end": rfc3339(u.end_ms),
+            "tokens": {
+                "input": u.input_tokens,
+                "uncached_input": u.uncached_input_tokens(),
+                "cache_read": u.cache_read_tokens,
+                "cache_write": u.cache_write_tokens,
+                "output": u.output_tokens,
+            },
+            "cost": {
+                "currency": currency,
+                "priced": c.priced,
+                "input": c.input,
+                "cache_read": c.cache_read,
+                "cache_write": c.cache_write,
+                "output": c.output,
+                "total": c.total(),
+            },
+        },
+    })
 }
 
 /// The `data` payload: the interval as stored (same field names as
@@ -243,5 +293,31 @@ mod tests {
             subject: &tenant,
         };
         assert_eq!(event(&i, &c, &opts)["subject"], UNATTRIBUTED);
+    }
+
+    #[test]
+    fn token_event_shape() {
+        let u = TokenUsage {
+            id: "abc/def".into(),
+            end_ms: 1_000,
+            model: Some("big".into()),
+            input_tokens: 10,
+            cache_read_tokens: 4,
+            output_tokens: 2,
+            ..Default::default()
+        };
+        let c = TokenCost {
+            input: 0.5,
+            output: 0.25,
+            priced: true,
+            ..Default::default()
+        };
+        let e = token_event(&u, &c, "mvmeter/", "USD", None);
+        assert_eq!(e["type"], TOKEN_EVENT_TYPE);
+        assert_eq!(e["source"], "mvmeter/tokens");
+        assert_eq!(e["id"], "abc/def");
+        assert_eq!(e["subject"], UNATTRIBUTED);
+        assert_eq!(e["data"]["tokens"]["uncached_input"], 6);
+        assert_eq!(e["data"]["cost"]["total"], 0.75);
     }
 }

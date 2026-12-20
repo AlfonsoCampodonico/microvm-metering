@@ -18,7 +18,7 @@ use clap::{
 };
 use mvmeter_core::{
     whatif::{self, Policy},
-    CostRecord, Identity, PriceModel, Rollup, TokenCost, TokenUsage, UsageInterval,
+    CostRecord, PriceModel, Rollup, TokenCost, TokenUsage, UsageInterval,
 };
 use mvmeter_export::{aggregate, cloudevents, genai, otlp, prometheus, Accumulator, Dimension};
 use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
@@ -158,6 +158,11 @@ enum Cmd {
         /// pull API). They are on by default for SQLite ledgers.
         #[arg(long)]
         no_fleet_api: bool,
+        /// With --spans: count a trace's model calls once its root span
+        /// arrives, or once no span of it has arrived for this long, e.g.
+        /// 2m. The root span often carries the session id.
+        #[arg(long, default_value = "2m", value_name = "WINDOW")]
+        trace_idle: String,
     },
     /// Fleet aggregator: pull node ledgers, allocate shared cost, reconcile
     /// with the cloud bill. See docs/fleet.md.
@@ -301,9 +306,19 @@ fn main() -> anyhow::Result<()> {
         Ok((intervals, costs))
     };
 
-    if !cli.spans.is_empty() && !matches!(cli.cmd, Cmd::Cost { .. } | Cmd::Tokens { .. }) {
-        bail!("--spans works with cost and tokens only");
+    if !cli.spans.is_empty()
+        && !matches!(
+            cli.cmd,
+            Cmd::Cost { .. } | Cmd::Tokens { .. } | Cmd::Export { .. } | Cmd::Serve { .. }
+        )
+    {
+        bail!("--spans works with cost, tokens, export and serve");
     }
+    let keys = genai::Keys {
+        tenant: cli.tenant_attrs.clone(),
+        session: cli.session_attrs.clone(),
+        ..Default::default()
+    };
     if let Cmd::Import { from } = &cli.cmd {
         return import(&cli.ledger, from);
     }
@@ -317,6 +332,7 @@ fn main() -> anyhow::Result<()> {
         node,
         instance_id,
         no_fleet_api,
+        trace_idle,
     } = &cli.cmd
     {
         if window_ms.is_some() {
@@ -339,6 +355,11 @@ fn main() -> anyhow::Result<()> {
         // `http::serve` takes an `Fn` and handles one scrape at a time, so
         // the borrow never overlaps.
         let state = RefCell::new((follower, Accumulator::new(&model, &dims.dims.0)));
+        if cli.spans.iter().any(|p| p.as_os_str() == "-") {
+            bail!("serve follows span files; stdin can't be followed");
+        }
+        let idle = std::time::Duration::from_millis(parse_window_ms(trace_idle)?);
+        let spans = RefCell::new(genai::Follower::new(&cli.spans, keys.clone(), idle));
         let api = if !no_fleet_api && LedgerFormat::detect(&cli.ledger) == LedgerFormat::Sqlite {
             Some(fleet::NodeApi::open(
                 &cli.ledger,
@@ -360,6 +381,13 @@ fn main() -> anyhow::Result<()> {
                 }
             };
             acc.add(&batch);
+            if !cli.spans.is_empty() {
+                let calls = spans
+                    .borrow_mut()
+                    .poll(std::time::Instant::now())
+                    .context("reading span files")?;
+                acc.add_tokens(&calls);
+            }
             Ok(prometheus::render(acc.snapshot()))
         };
         return http::serve_routes(listen, tls, |path, query| match path {
@@ -387,15 +415,15 @@ fn main() -> anyhow::Result<()> {
             .subcommand_matches("export")
             .expect("export matches");
         let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
-        return export_events_since_checkpoint(
-            &cli.ledger,
-            &model,
-            cutoff,
-            events,
-            push,
-            sub,
-            path,
-        );
+        export_events_since_checkpoint(&cli.ledger, &model, cutoff, events, push, sub, path)?;
+        if !cli.spans.is_empty() {
+            // Token events have no checkpoint: all of them go each run, and
+            // receivers deduplicate on source and id. Bound it with --since.
+            let (usage, tcosts) = load_tokens(&cli.spans, &keys, cutoff, &[], &model)?;
+            let target = events_target(events, push, sub)?;
+            send_token_events(&usage, &tcosts, &model.currency, events, &target)?;
+        }
+        return Ok(());
     }
     // `tokens` only borrows tenant and task from the ledger, so it runs
     // without one.
@@ -410,11 +438,6 @@ fn main() -> anyhow::Result<()> {
     let tokens = if cli.spans.is_empty() {
         None
     } else {
-        let keys = genai::Keys {
-            tenant: cli.tenant_attrs.clone(),
-            session: cli.session_attrs.clone(),
-            ..Default::default()
-        };
         let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
         Some(load_tokens(&cli.spans, &keys, cutoff, &intervals, &model)?)
     };
@@ -445,9 +468,17 @@ fn main() -> anyhow::Result<()> {
                 let sub = matches
                     .subcommand_matches("export")
                     .expect("export matches");
-                return export_events(&intervals, &costs, &model.currency, events, push, sub);
+                export_events(&intervals, &costs, &model.currency, events, push, sub)?;
+                if let Some((usage, tcosts)) = &tokens {
+                    let target = events_target(events, push, sub)?;
+                    send_token_events(usage, tcosts, &model.currency, events, &target)?;
+                }
+                return Ok(());
             }
-            let snap = aggregate(&intervals, &costs, &dims.dims.0, &model.currency);
+            let mut snap = aggregate(&intervals, &costs, &dims.dims.0, &model.currency);
+            if let Some((usage, tcosts)) = &tokens {
+                snap.add_tokens(usage, tcosts, &dims.dims.0);
+            }
             match (format, endpoint) {
                 (_, Some(url)) => {
                     let body = otlp::request(&snap, now_ms(), service_name).to_string();
@@ -711,6 +742,40 @@ fn export_events(
     Ok(())
 }
 
+/// Print or push one CloudEvent per model call.
+fn send_token_events(
+    usage: &[TokenUsage],
+    costs: &[TokenCost],
+    currency: &str,
+    args: &EventArgs,
+    target: &Option<http::PushOptions>,
+) -> anyhow::Result<()> {
+    let events: Vec<serde_json::Value> = usage
+        .iter()
+        .zip(costs)
+        .map(|(u, c)| {
+            let subject = match args.subject {
+                By::Tenant => u.identity.tenant.clone(),
+                By::Session => u.identity.session.clone(),
+                By::Task => u.identity.task.clone(),
+                By::Sandbox | By::Node => None,
+            };
+            cloudevents::token_event(u, c, &args.source, currency, subject)
+        })
+        .collect();
+    let mut sent = 0;
+    for chunk in events.chunks(args.batch_size as usize) {
+        if !deliver(target, chunk, sent, events.len())? {
+            return Ok(());
+        }
+        sent += chunk.len();
+    }
+    if let Some(o) = target {
+        eprintln!("mvmeter: pushed {sent} token events to {}", o.endpoint);
+    }
+    Ok(())
+}
+
 /// `--events-checkpoint`: send only intervals added to the SQLite ledger
 /// since the last successful run, saving the cursor after every batch.
 fn export_events_since_checkpoint(
@@ -890,7 +955,9 @@ fn load_tokens(
         );
         usage.extend(us.into_iter().filter(|u| seen.insert(u.id.clone())));
     }
-    join_identity(&mut usage, intervals);
+    let mut sessions = genai::SessionIndex::default();
+    sessions.add(intervals);
+    genai::join_identity(&mut usage, &sessions);
     let costs: Vec<TokenCost> = usage.iter().map(|u| model.price_tokens(u)).collect();
     let unpriced: BTreeSet<&str> = usage
         .iter()
@@ -905,33 +972,6 @@ fn load_tokens(
         );
     }
     Ok((usage, costs))
-}
-
-/// Model calls carry a session; the tenant and task they lack come from the
-/// sandbox intervals of that session.
-fn join_identity(usage: &mut [TokenUsage], intervals: &[UsageInterval]) {
-    let mut by_session: BTreeMap<&str, &Identity> = BTreeMap::new();
-    for i in intervals {
-        if let Some(s) = &i.identity.session {
-            by_session.entry(s).or_insert(&i.identity);
-        }
-    }
-    for u in usage {
-        let Some(id) = u
-            .identity
-            .session
-            .as_deref()
-            .and_then(|s| by_session.get(s))
-        else {
-            continue;
-        };
-        if u.identity.tenant.is_none() {
-            u.identity.tenant = id.tenant.clone();
-        }
-        if u.identity.task.is_none() {
-            u.identity.task = id.task.clone();
-        }
-    }
 }
 
 fn token_key(by: TokensBy, u: &TokenUsage) -> String {
