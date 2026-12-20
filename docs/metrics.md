@@ -1,5 +1,8 @@
 # Metrics export
 
+> For billing systems that take raw usage records rather than metrics, see
+> [cloudevents.md](cloudevents.md): one CloudEvent per interval.
+
 `mvmeter` turns the interval ledger into metrics for Prometheus or any
 OpenTelemetry backend. It reads the ledger, prices it with the price model
 (`--rates`), groups it by the labels you choose, and emits cumulative

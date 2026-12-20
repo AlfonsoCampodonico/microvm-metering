@@ -108,8 +108,10 @@ from intervals and can be rebuilt.
 VMs, applies the rate card and allocation policies (VMM overhead, warm pools,
 idle capacity, snapshots).
 
-**Exporters.** Today the `mvmeter` CLI. Planned: OTel metrics, CloudEvents,
-and a token join against OTel GenAI spans keyed on session ID.
+**Exporters.** The `mvmeter` CLI: Prometheus and OTLP metrics
+([metrics.md](metrics.md)) and one CloudEvent per interval for billing
+systems ([cloudevents.md](cloudevents.md)). Planned: a token join against
+OTel GenAI spans keyed on session ID.
 
 ## What the CPU number means
 

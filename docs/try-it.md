@@ -105,3 +105,13 @@ curl -s localhost:9464/metrics | grep mvmeter_cost_total
 ```
 
 See [metrics.md](metrics.md) for the metric list and an OTLP push.
+
+For billing systems, print one CloudEvent per interval instead:
+
+```bash
+./target/debug/mvmeter --ledger examples/intervals.jsonl --rates examples/price-model.json \
+  export --format cloudevents --subject tenant
+```
+
+See [cloudevents.md](cloudevents.md) for the event format and pushing to
+OpenMeter.

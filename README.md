@@ -10,7 +10,8 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 > **Status: M0 spike.** The host agent meters Firecracker microVMs from the
 > jailer's cgroup v2 tree and writes a local ledger; the CLI prices it. No
 > fleet aggregation or pause/snapshot tracking yet. The CLI can export
-> Prometheus and OpenTelemetry metrics ([docs/metrics.md](docs/metrics.md)). See the
+> Prometheus and OpenTelemetry metrics ([docs/metrics.md](docs/metrics.md)), and
+> CloudEvents for billing systems ([docs/cloudevents.md](docs/cloudevents.md)). See the
 > [roadmap](docs/roadmap.md).
 
 ## Why
@@ -113,6 +114,12 @@ mvmeter serve --listen 0.0.0.0:9464 --labels tenant,node,state     # Prometheus 
 mvmeter export --endpoint https://otel-collector:4318/v1/metrics   # OTLP/HTTP push
 ```
 
+Or into a billing system, one CloudEvent per interval:
+
+```bash
+mvmeter export --since 1h --events-endpoint https://openmeter.example/api/v1/events
+```
+
 See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 
 ## Layout
@@ -121,7 +128,7 @@ See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 | --- | --- |
 | `crates/mvmeter-core` | Usage interval, rate card, price model, cost records and rollups |
 | `crates/mvmeter-agent` | Host agent: runtime adapters, cgroup readers, collector, ledger |
-| `crates/mvmeter-export` | Metric aggregation, Prometheus text and OTLP JSON |
+| `crates/mvmeter-export` | Metric aggregation, Prometheus text, OTLP JSON and CloudEvents |
 | `crates/mvmeter-store` | Interval ledgers: JSON lines and SQLite |
 | `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve`, `import` |
 | `dashboards/` | Grafana dashboard for the Prometheus metrics |
