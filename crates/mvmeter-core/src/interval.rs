@@ -23,6 +23,9 @@ pub struct Identity {
 }
 
 /// Allocated and consumed resources over the interval.
+///
+/// Counters are deltas over the interval. Fields added after v0 default to
+/// zero when read, so older ledgers still parse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
     pub vcpu_alloc: u32,
@@ -32,6 +35,41 @@ pub struct Resources {
     pub disk_bytes: u64,
     pub net_tx_bytes: u64,
     pub net_rx_bytes: u64,
+
+    /// `cpu.stat` `user_usec` delta.
+    #[serde(default)]
+    pub cpu_user_usec: u64,
+    /// `cpu.stat` `system_usec` delta.
+    #[serde(default)]
+    pub cpu_system_usec: u64,
+    /// `cpu.stat` `throttled_usec` delta: time the guest wanted CPU but hit
+    /// its `cpu.max` quota.
+    #[serde(default)]
+    pub cpu_throttled_usec: u64,
+    /// `memory.swap.peak` over the interval (or lifetime, see flags).
+    #[serde(default)]
+    pub mem_swap_peak_bytes: u64,
+    /// `memory.events` `oom_kill` delta.
+    #[serde(default)]
+    pub oom_kills: u64,
+    /// `io.stat` `rbytes`, summed over devices.
+    #[serde(default)]
+    pub io_read_bytes: u64,
+    /// `io.stat` `wbytes`, summed over devices.
+    #[serde(default)]
+    pub io_write_bytes: u64,
+    /// `io.stat` `rios`, summed over devices.
+    #[serde(default)]
+    pub io_read_ops: u64,
+    /// `io.stat` `wios`, summed over devices.
+    #[serde(default)]
+    pub io_write_ops: u64,
+    /// Packets the guest sent.
+    #[serde(default)]
+    pub net_tx_packets: u64,
+    /// Packets the guest received.
+    #[serde(default)]
+    pub net_rx_packets: u64,
 }
 
 /// One sandbox, in one state, between two lifecycle events.
@@ -102,6 +140,15 @@ mod tests {
     fn active_ratio_is_used_over_allocated() {
         // 2 vCPU * 10 s = 20 CPU-seconds allocated; 5 used.
         assert!((sample().active_ratio() - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v0_resources_still_parse() {
+        let v0 = r#"{"vcpu_alloc":2,"cpu_usage_usec":1,"mem_alloc_bytes":3,
+            "mem_peak_bytes":4,"disk_bytes":0,"net_tx_bytes":5,"net_rx_bytes":6}"#;
+        let r: Resources = serde_json::from_str(v0).unwrap();
+        assert_eq!(r.net_rx_bytes, 6);
+        assert_eq!(r.io_write_bytes, 0);
     }
 
     #[test]

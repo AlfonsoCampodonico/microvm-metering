@@ -9,19 +9,20 @@ use mvmeter_core::{Identity, Resources, SandboxState, UsageInterval};
 
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind},
-    cgroup,
+    cgroup::{self, CpuStat, IoStat, PeakReader},
     identity::Sidecar,
+    net::{NetCounters, NetPaths, TapMeter},
 };
 
 /// Counters sampled at an interval boundary.
 #[derive(Debug, Clone, Copy, Default)]
 struct Sample {
-    cpu_usec: u64,
-    net_tx: u64,
-    net_rx: u64,
+    cpu: CpuStat,
+    io: IoStat,
+    oom_kills: u64,
+    net: NetCounters,
 }
 
-#[derive(Debug)]
 struct Open {
     state: SandboxState,
     start_ms: u64,
@@ -32,7 +33,13 @@ struct Open {
     identity: Identity,
     vcpus: u32,
     mem_bytes: u64,
-    tap: Option<String>,
+    mem_peak: Option<PeakReader>,
+    swap_peak: Option<PeakReader>,
+    /// The cgroup was fresh when this interval opened, so a lifetime peak
+    /// is also this interval's peak.
+    fresh_cgroup: bool,
+    taps: Vec<String>,
+    netns: Option<PathBuf>,
     flags: Vec<String>,
 }
 
@@ -40,8 +47,11 @@ pub struct Collector {
     node: String,
     runtime: &'static str,
     identity_dir: Option<PathBuf>,
-    sys_class_net: PathBuf,
+    net_paths: NetPaths,
     open: HashMap<String, Open>,
+    /// Tap meters live for a whole run (start to stop), across pause and
+    /// resume, because they hold the VM's network namespace open.
+    nets: HashMap<String, TapMeter>,
     seq: u64,
 }
 
@@ -51,8 +61,9 @@ impl Collector {
             node: node.into(),
             runtime,
             identity_dir: None,
-            sys_class_net: PathBuf::from("/sys/class/net"),
+            net_paths: NetPaths::default(),
             open: HashMap::new(),
+            nets: HashMap::new(),
             seq: 0,
         }
     }
@@ -63,7 +74,13 @@ impl Collector {
     }
 
     pub fn with_sys_class_net(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.sys_class_net = dir.into();
+        self.net_paths.sys_class_net = dir.into();
+        self
+    }
+
+    /// Where `/proc` is, for tap discovery. Tests point this at a fake tree.
+    pub fn with_proc_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.net_paths.proc_root = dir.into();
         self
     }
 
@@ -79,13 +96,18 @@ impl Collector {
             Start => {
                 // A duplicate start closes whatever was open, so nothing is lost.
                 let closed = self.close(ev);
+                self.nets.remove(&ev.sandbox_id);
                 self.open_new(ev, SandboxState::Running);
                 closed
             }
             Pause => self.transition(ev, SandboxState::Paused),
             Resume | Restore => self.transition(ev, SandboxState::Running),
             Snapshot => self.transition(ev, SandboxState::Snapshotted),
-            Stop => self.close(ev),
+            Stop => {
+                let closed = self.close(ev);
+                self.nets.remove(&ev.sandbox_id);
+                closed
+            }
         }
     }
 
@@ -103,6 +125,7 @@ impl Collector {
                     partial_start: false,
                     missed_start: false,
                 })?;
+                self.nets.remove(&i.sandbox_id);
                 i.flags.push("agent_shutdown".into());
                 Some(i)
             })
@@ -121,13 +144,20 @@ impl Collector {
 
     fn open_new(&mut self, ev: &LifecycleEvent, state: SandboxState) {
         let sidecar = Sidecar::load(self.identity_dir.as_deref(), &ev.sandbox_id);
-        let tap = sidecar.tap.clone();
+        let taps = sidecar.all_taps();
+        let netns = sidecar.netns.clone();
         // A missed run sits in a fresh cgroup: its baseline is zero.
         let sample = if ev.missed_start {
             Sample::default()
         } else {
-            self.sample(&ev.cgroup_path, tap.as_deref())
-                .unwrap_or_default()
+            self.sample(
+                &ev.sandbox_id,
+                &ev.cgroup_path,
+                &taps,
+                netns.as_deref(),
+                NetCounters::default(),
+            )
+            .unwrap_or_default()
         };
         let vcpus = sidecar
             .vcpus
@@ -145,6 +175,7 @@ impl Collector {
         if ev.missed_start {
             flags.push("missed_start".into());
         }
+        let fresh_cgroup = ev.kind == LifecycleKind::Start && !ev.partial_start;
         self.open.insert(
             ev.sandbox_id.clone(),
             Open {
@@ -161,7 +192,11 @@ impl Collector {
                 },
                 vcpus,
                 mem_bytes,
-                tap,
+                mem_peak: PeakReader::open(&ev.cgroup_path.join("memory.peak")).ok(),
+                swap_peak: PeakReader::open(&ev.cgroup_path.join("memory.swap.peak")).ok(),
+                fresh_cgroup,
+                taps,
+                netns,
                 flags,
             },
         );
@@ -169,14 +204,33 @@ impl Collector {
 
     fn close(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
         let mut open = self.open.remove(&ev.sandbox_id)?;
-        let end = match self.sample(&open.cgroup, open.tap.as_deref()) {
+        let end = match self.sample(
+            &ev.sandbox_id,
+            &open.cgroup,
+            &open.taps,
+            open.netns.as_deref(),
+            open.last.net,
+        ) {
             Some(s) => s,
             None => {
                 open.flags.push("stats_lost".into());
                 open.last
             }
         };
-        let mem_peak = cgroup::memory_peak_bytes(&open.cgroup).unwrap_or(0);
+        let mut lifetime_peak = false;
+        let mut peak = |r: &mut Option<PeakReader>| match r {
+            Some(r) => {
+                lifetime_peak |= !r.per_interval();
+                r.read().unwrap_or(0)
+            }
+            None => 0,
+        };
+        let mem_peak = peak(&mut open.mem_peak);
+        let swap_peak = peak(&mut open.swap_peak);
+        if lifetime_peak && !open.fresh_cgroup {
+            open.flags.push("mem_peak_lifetime".into());
+        }
+        let (b, e) = (open.base, end);
         self.seq += 1;
         Some(UsageInterval {
             interval_id: format!("{}-{}-{}", ev.sandbox_id, open.start_ms, self.seq),
@@ -189,28 +243,64 @@ impl Collector {
             identity: open.identity,
             resources: Resources {
                 vcpu_alloc: open.vcpus,
-                cpu_usage_usec: end.cpu_usec.saturating_sub(open.base.cpu_usec),
+                cpu_usage_usec: e.cpu.usage_usec.saturating_sub(b.cpu.usage_usec),
                 mem_alloc_bytes: open.mem_bytes,
                 mem_peak_bytes: mem_peak,
                 disk_bytes: 0,
                 // From the host's side of the tap, rx is what the guest sent.
-                net_tx_bytes: end.net_rx.saturating_sub(open.base.net_rx),
-                net_rx_bytes: end.net_tx.saturating_sub(open.base.net_tx),
+                net_tx_bytes: e.net.rx_bytes.saturating_sub(b.net.rx_bytes),
+                net_rx_bytes: e.net.tx_bytes.saturating_sub(b.net.tx_bytes),
+                cpu_user_usec: e.cpu.user_usec.saturating_sub(b.cpu.user_usec),
+                cpu_system_usec: e.cpu.system_usec.saturating_sub(b.cpu.system_usec),
+                cpu_throttled_usec: e.cpu.throttled_usec.saturating_sub(b.cpu.throttled_usec),
+                mem_swap_peak_bytes: swap_peak,
+                oom_kills: e.oom_kills.saturating_sub(b.oom_kills),
+                io_read_bytes: e.io.rbytes.saturating_sub(b.io.rbytes),
+                io_write_bytes: e.io.wbytes.saturating_sub(b.io.wbytes),
+                io_read_ops: e.io.rios.saturating_sub(b.io.rios),
+                io_write_ops: e.io.wios.saturating_sub(b.io.wios),
+                net_tx_packets: e.net.rx_packets.saturating_sub(b.net.rx_packets),
+                net_rx_packets: e.net.tx_packets.saturating_sub(b.net.tx_packets),
             },
             flags: open.flags,
         })
     }
 
-    /// Read counters. `None` if the cgroup is gone.
-    fn sample(&self, cg: &Path, tap: Option<&str>) -> Option<Sample> {
-        let cpu_usec = cgroup::cpu_usage_usec(cg).ok()?;
-        let (net_tx, net_rx) = tap
-            .and_then(|t| cgroup::netdev_bytes(&self.sys_class_net, t).ok())
-            .unwrap_or((0, 0));
+    /// Read counters. `None` if the cgroup is gone. `net_fallback` stands in
+    /// for tap counters that cannot be read (tap already deleted).
+    fn sample(
+        &mut self,
+        id: &str,
+        cg: &Path,
+        taps: &[String],
+        netns: Option<&Path>,
+        net_fallback: NetCounters,
+    ) -> Option<Sample> {
+        let cpu = cgroup::cpu_stat(cg).ok()?;
         Some(Sample {
-            cpu_usec,
-            net_tx,
-            net_rx,
+            cpu,
+            io: cgroup::io_stat(cg),
+            oom_kills: cgroup::oom_kills(cg).unwrap_or(0),
+            net: self
+                .net_counters(id, cg, taps, netns)
+                .unwrap_or(net_fallback),
         })
+    }
+
+    /// Tap counters, resolving the meter on first use. A meter found only
+    /// after the interval opened has a zero baseline, which is right for the
+    /// usual fresh tap per VM.
+    fn net_counters(
+        &mut self,
+        id: &str,
+        cg: &Path,
+        taps: &[String],
+        netns: Option<&Path>,
+    ) -> Option<NetCounters> {
+        if !self.nets.contains_key(id) {
+            let meter = TapMeter::resolve(&self.net_paths, cg, taps, netns)?;
+            self.nets.insert(id.to_string(), meter);
+        }
+        self.nets.get_mut(id)?.read()
     }
 }

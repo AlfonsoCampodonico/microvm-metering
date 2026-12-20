@@ -5,10 +5,15 @@
 //!
 //! ```json
 //! {"tenant": "acme", "session": "sess_9k2", "task": "build_4411",
-//!  "labels": {"kind": "build"}, "vcpus": 2, "mem_mib": 4096, "tap": "tap-7f3a"}
+//!  "labels": {"kind": "build"}, "vcpus": 2, "mem_mib": 4096, "tap": "tap-7f3a",
+//!  "netns": "/var/run/netns/vm-7f3a"}
 //! ```
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::Deserialize;
 
@@ -25,9 +30,20 @@ pub struct Sidecar {
     pub mem_mib: Option<u64>,
     /// Host tap device backing the guest NIC.
     pub tap: Option<String>,
+    /// More taps, for guests with several NICs.
+    #[serde(default)]
+    pub taps: Vec<String>,
+    /// Network namespace the taps live in (jailer `--netns`), when it is not
+    /// the host's.
+    pub netns: Option<PathBuf>,
 }
 
 impl Sidecar {
+    /// `tap` and `taps` together.
+    pub fn all_taps(&self) -> Vec<String> {
+        self.tap.iter().chain(&self.taps).cloned().collect()
+    }
+
     /// Load the sidecar for `sandbox_id`, or an empty one if there is none.
     pub fn load(dir: Option<&Path>, sandbox_id: &str) -> Self {
         let Some(dir) = dir else {

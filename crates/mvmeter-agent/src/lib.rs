@@ -2,8 +2,9 @@
 //!
 //! The agent never polls. A [`RuntimeAdapter`] reports lifecycle events; the
 //! [`Collector`] closes the open interval for that sandbox with a cgroup v2
-//! read (`cpu.stat`, `memory.peak`) plus tap-device byte counters, and opens
-//! the next one. A 20-second sandbox that starts and stops between two metric
+//! read (`cpu.stat`, `memory.peak`, `memory.swap.peak`, `memory.events`,
+//! `io.stat`) plus the counters of the VM's tap devices, and opens the next
+//! one. A 20-second sandbox that starts and stops between two metric
 //! scrapes is still measured exactly.
 
 pub mod adapter;
@@ -12,6 +13,7 @@ pub mod collector;
 pub mod firecracker;
 pub mod identity;
 pub mod ledger;
+pub mod net;
 
 pub use adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter};
 pub use collector::Collector;
