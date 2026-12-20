@@ -35,8 +35,8 @@ jobs:
       - uses: azure/setup-helm@v4
       - name: Install kind
         run: |
-          curl -fsSLo /usr/local/bin/kind https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64
-          chmod +x /usr/local/bin/kind
+          curl -fsSLo "$RUNNER_TEMP/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
       - uses: docker/setup-buildx-action@v3
       - name: Build image
         uses: docker/build-push-action@v6
