@@ -116,6 +116,7 @@ again, and the receiver drops the ones it already has.
 | `--subject` | | `tenant` (default), `session`, `task`, `sandbox`, `node` |
 | `--source` | | default `mvmeter` |
 | `--batch-size` | | default 100 |
+| `--events-checkpoint` | `MVMETER_EVENTS_CHECKPOINT` | cursor file; see [below](#send-only-whats-new) |
 | `--ca-cert`, `--client-cert`, `--client-key`, `--require-post-quantum`, `--timeout-secs` | flags only | Same TLS client as the OTLP push, post-quantum key exchange included ([metrics.md](metrics.md#post-quantum-tls)). |
 
 The TLS options are shared with the OTLP push, but the
@@ -124,10 +125,42 @@ or client certificate meant for the OpenTelemetry collector is never sent to
 the events endpoint. Pass the TLS flags explicitly for the events push.
 `--endpoint` (OTLP) cannot be combined with `--format cloudevents`.
 
-### Schedule
+### Send only what's new
 
-Events exist once an interval closes, and the ledger keeps every interval, so
-push from cron or a Kubernetes CronJob with an overlapping window:
+With `--events-checkpoint <file>`, each run sends only the intervals added
+to the ledger since the last successful one:
+
+```bash
+# every 5 minutes
+*/5 * * * * mvmeter --rates /etc/mvmeter/prices.json export \
+  --events-checkpoint /var/lib/mvmeter/events.checkpoint.json \
+  --events-endpoint https://openmeter.example/api/v1/events
+```
+
+- The file holds the ledger's ID and the last row (`seq`) delivered:
+  `{"ledger_id":"…","seq":1234}`. It is rewritten atomically after every
+  batch the receiver accepts, so if a push fails the next run resends from
+  the failed batch on, never skipping anything.
+- It needs a SQLite ledger (the default). Move a JSON-lines ledger over with
+  `mvmeter import` first.
+- A recreated ledger gets a new ID, and the run sends it from the start
+  instead of skipping its first rows. A missing checkpoint file also means
+  "from the start", so the first run sends the whole history; add `--since`
+  to that run to skip old intervals (they are passed over for good, not
+  held back).
+- Intervals are priced against the whole ledger, so `billing.minimum_secs`
+  lands on each sandbox's real first interval even when that interval went
+  out in an earlier run.
+- Without `--events-endpoint` it prints the new events and moves the cursor
+  on, for piping into another sender.
+- Two runs at once may both send the same rows. The receiver's
+  deduplication absorbs that, but don't schedule overlapping runs on
+  purpose.
+
+### Without a checkpoint
+
+The ledger keeps every interval, so a stateless run can push an overlapping
+window instead:
 
 ```bash
 # every 10 minutes, look back an hour; duplicates are dropped by (source, id)
@@ -178,12 +211,12 @@ to match how customers are keyed there.
 - **Meter quantities, not `cost`, if you price elsewhere.** `cost` is
   mvmeter's own estimate from `--rates`. A billing system with its own prices
   should meter `usage` and ignore `cost`.
-- **Minimum billable time depends on the window.** `billing.minimum_secs`
-  applies to the earliest interval of each sandbox *in the intervals read*.
-  With `--since`, a sandbox that started before the window has its first
-  in-window interval treated as its first, so `cost` can come out higher
-  than in a full export. The first version a receiver keeps wins. If you
-  use `minimum_secs`, meter `usage` or apply the minimum in the billing
-  system.
+- **Minimum billable time with `--since` alone.** Without a checkpoint,
+  `billing.minimum_secs` applies to the earliest interval of each sandbox
+  *in the intervals read*. A sandbox that started before the `--since`
+  window has its first in-window interval treated as its first, so `cost`
+  can come out higher than in a full export, and the first version a
+  receiver keeps wins. Use `--events-checkpoint`, which prices against the
+  whole ledger, or meter `usage` instead of `cost`.
 - **Re-pricing doesn't reach events already sent.** A receiver that
   deduplicates keeps the first cost it saw for an interval.

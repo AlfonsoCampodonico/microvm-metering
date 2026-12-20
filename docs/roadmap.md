@@ -27,7 +27,8 @@ Each milestone ends with something you can demo.
 3. **M2: Fleet.** Central aggregator, OTel metrics and CloudEvents export,
    allocation policies for VMM overhead and warm pools.
    - Done: CloudEvents export (`export --format cloudevents`, batch push
-     with `--events-endpoint`, OpenMeter-ready; docs/cloudevents.md).
+     with `--events-endpoint`, `--events-checkpoint` to send only new
+     intervals, OpenMeter-ready; docs/cloudevents.md).
    - Exit: the cluster total matches the cloud bill within 5%.
 4. **M3: Kubernetes and Kata.** RuntimeClass-aware adapter, pod-overhead
    accounting, identity from pod labels and annotations.

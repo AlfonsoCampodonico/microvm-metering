@@ -117,7 +117,8 @@ mvmeter export --endpoint https://otel-collector:4318/v1/metrics   # OTLP/HTTP p
 Or into a billing system, one CloudEvent per interval:
 
 ```bash
-mvmeter export --since 1h --events-endpoint https://openmeter.example/api/v1/events
+mvmeter export --events-checkpoint /var/lib/mvmeter/events.checkpoint.json \
+  --events-endpoint https://openmeter.example/api/v1/events   # only what's new each run
 ```
 
 See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
