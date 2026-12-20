@@ -12,7 +12,10 @@ use std::{
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
-use mvmeter_core::{CostRecord, PriceModel, Rollup, UsageInterval};
+use mvmeter_core::{
+    whatif::{self, Policy},
+    CostRecord, PriceModel, Rollup, UsageInterval,
+};
 use mvmeter_export::{aggregate, otlp, prometheus, Accumulator, Dimension};
 use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
 
@@ -48,6 +51,15 @@ enum Cmd {
     Idle {
         #[arg(long, value_enum, default_value_t = By::Session)]
         by: By,
+        /// Estimate what a timeout policy would have saved, e.g. pause=30s
+        /// or snapshot=5m. Prints a low and a high estimate; see
+        /// docs/what-if.md.
+        #[arg(long, value_name = "ACTION=AFTER")]
+        what_if: Option<Policy>,
+        /// With --what-if: a run whose CPU use stayed under this percentage
+        /// of its vCPUs counts as idle throughout (the low estimate).
+        #[arg(long, default_value_t = 5.0, value_name = "PCT")]
+        idle_below: f64,
     },
     /// One priced line per interval.
     Intervals,
@@ -290,7 +302,18 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        &Cmd::Cost { by } | &Cmd::Idle { by } => {
+        &Cmd::Idle {
+            by,
+            what_if: Some(mut policy),
+            idle_below,
+        } => {
+            if !(0.0..=100.0).contains(&idle_below) {
+                bail!("--idle-below is a percentage, 0 to 100");
+            }
+            policy.idle_below = idle_below / 100.0;
+            print_what_if(by, &intervals, &costs, &policy);
+        }
+        &Cmd::Cost { by } | &Cmd::Idle { by, .. } => {
             let idle = matches!(cli.cmd, Cmd::Idle { .. });
             let mut groups: BTreeMap<String, (Rollup, BTreeSet<String>)> = BTreeMap::new();
             for (i, c) in intervals.iter().zip(&costs) {
@@ -360,6 +383,88 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `idle --what-if`: today's idle cost next to what the policy would have
+/// saved, low and high (see `mvmeter_core::whatif`).
+fn print_what_if(by: By, intervals: &[UsageInterval], costs: &[CostRecord], policy: &Policy) {
+    #[derive(Default)]
+    struct Row {
+        rollup: Rollup,
+        sandboxes: BTreeSet<String>,
+        acted: (u64, u64),
+        saved: (f64, f64),
+    }
+    let mut groups: BTreeMap<String, Row> = BTreeMap::new();
+    for (i, c) in intervals.iter().zip(costs) {
+        let g = groups.entry(by.key(i)).or_default();
+        g.rollup.add(i, c);
+        g.sandboxes.insert(i.sandbox_id.clone());
+    }
+    for e in whatif::estimate(intervals, costs, policy) {
+        let g = groups.entry(by.key(&intervals[e.first])).or_default();
+        g.acted.0 += (e.saved_secs.0 > 0.0) as u64;
+        g.acted.1 += (e.saved_secs.1 > 0.0) as u64;
+        g.saved.0 += e.saved.0;
+        g.saved.1 += e.saved.1;
+    }
+    let mut rows: Vec<(String, Row)> = groups.into_iter().collect();
+    rows.sort_by(|a, b| b.1.saved.1.total_cmp(&a.1.saved.1));
+    let verb = match policy.action {
+        whatif::Action::Pause => "PAUSES",
+        whatif::Action::Snapshot => "SNAPSHOTS",
+    };
+    println!(
+        "{:<24} {:>9} {:>7} {:>12} {:>12} {:>14} {:>14} {:>12}",
+        "GROUP", "SANDBOXES", "ACTIVE", "IDLE COST", verb, "SAVED LOW", "SAVED HIGH", "TOTAL"
+    );
+    let (mut idle, mut low, mut high, mut total) = (0.0, 0.0, 0.0, 0.0);
+    for (k, r) in &rows {
+        println!(
+            "{:<24} {:>9} {:>6.0}% {:>12} {:>12} {:>14} {:>14} {:>12}",
+            k,
+            r.sandboxes.len(),
+            r.rollup.active_ratio() * 100.0,
+            usd(r.rollup.idle_compute),
+            format!("{}-{}", r.acted.0, r.acted.1),
+            usd(r.saved.0),
+            usd(r.saved.1),
+            usd(r.rollup.total)
+        );
+        idle += r.rollup.idle_compute;
+        low += r.saved.0;
+        high += r.saved.1;
+        total += r.rollup.total;
+    }
+    println!(
+        "{:<24} {:>9} {:>7} {:>12} {:>12} {:>14} {:>14} {:>12}",
+        "TOTAL",
+        "",
+        "",
+        usd(idle),
+        "",
+        usd(low),
+        usd(high),
+        usd(total)
+    );
+    let pct = |v: f64| if total > 0.0 { v / total * 100.0 } else { 0.0 };
+    println!();
+    println!(
+        "{} after {}s idle would have saved {} to {} ({:.1}% to {:.1}% of total).",
+        match policy.action {
+            whatif::Action::Pause => "Pausing",
+            whatif::Action::Snapshot => "Snapshotting",
+        },
+        policy.after_secs,
+        usd(low),
+        usd(high),
+        pct(low),
+        pct(high)
+    );
+    println!(
+        "Low: only runs under {}% CPU count as idle. High: each run's idle time came in one stretch.",
+        policy.idle_below * 100.0
+    );
 }
 
 fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
