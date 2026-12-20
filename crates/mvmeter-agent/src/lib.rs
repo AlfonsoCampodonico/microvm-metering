@@ -9,13 +9,14 @@
 
 pub mod adapter;
 pub mod cgroup;
+pub mod cloud_hypervisor;
 pub mod collector;
 pub mod firecracker;
 pub mod identity;
 pub mod ledger;
 pub mod net;
 
-pub use adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter};
+pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter};
 pub use collector::Collector;
 
 /// Milliseconds since the Unix epoch.

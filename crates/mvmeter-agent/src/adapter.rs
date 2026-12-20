@@ -40,3 +40,39 @@ pub trait RuntimeAdapter {
     /// Block until the next lifecycle event. `Ok(None)` means the source ended.
     fn next_event(&mut self) -> std::io::Result<Option<LifecycleEvent>>;
 }
+
+/// What event sources send to the agent's main loop.
+#[derive(Debug)]
+pub enum Feed {
+    /// A lifecycle event for the named runtime.
+    Event(&'static str, LifecycleEvent),
+    /// The named adapter stopped (its source ended or failed).
+    Ended(&'static str),
+}
+
+/// Run `adapter` on its own thread, forwarding each event tagged with the
+/// adapter's runtime name, then [`Feed::Ended`] when the source ends or fails.
+/// A failure is reported on stderr.
+pub fn spawn<A>(mut adapter: A, tx: std::sync::mpsc::Sender<Feed>) -> std::thread::JoinHandle<()>
+where
+    A: RuntimeAdapter + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let name = adapter.name();
+        loop {
+            match adapter.next_event() {
+                Ok(Some(ev)) => {
+                    if tx.send(Feed::Event(name, ev)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("mvmeter-agent: {name} adapter stopped: {e}");
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(Feed::Ended(name));
+    })
+}
