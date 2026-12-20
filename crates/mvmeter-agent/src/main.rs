@@ -67,7 +67,7 @@ struct RunArgs {
 
     /// Where to append intervals: SQLite for `.db`, `.sqlite` or `.sqlite3`,
     /// JSON lines otherwise. `-` writes JSON lines to stdout.
-    #[arg(long, default_value = "/var/lib/mvmeter/intervals.jsonl")]
+    #[arg(long, default_value = "/var/lib/mvmeter/intervals.db")]
     ledger: PathBuf,
 
     /// Directory of `<sandbox_id>.json` identity sidecars.

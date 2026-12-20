@@ -74,10 +74,10 @@ the agent next to it:
 sudo ./target/release/mvmeter-agent \
   --cgroup-root /sys/fs/cgroup/firecracker \
   --identity-dir /run/mvmeter/identity \
-  --ledger /var/lib/mvmeter/intervals.db   # or .jsonl, see docs/ledger.md
+  --ledger /var/lib/mvmeter/intervals.db   # the default; .jsonl also works, see docs/ledger.md
 
-mvmeter --ledger /var/lib/mvmeter/intervals.db cost --by session --since 24h
-mvmeter --ledger /var/lib/mvmeter/intervals.db idle --by tenant
+mvmeter cost --by session --since 24h
+mvmeter idle --by tenant
 ```
 
 Identity comes from a sidecar file the orchestrator writes before boot,

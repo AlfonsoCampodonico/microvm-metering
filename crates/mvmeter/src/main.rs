@@ -21,11 +21,7 @@ use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
 struct Cli {
     /// Ledger of usage intervals: SQLite (`.db`, `.sqlite`, `.sqlite3`) or
     /// JSON lines (anything else). `-` reads JSON lines from stdin.
-    #[arg(
-        long,
-        global = true,
-        default_value = "/var/lib/mvmeter/intervals.jsonl"
-    )]
+    #[arg(long, global = true, default_value = "/var/lib/mvmeter/intervals.db")]
     ledger: PathBuf,
 
     /// Price model JSON (or a bare rate card). Defaults to illustrative

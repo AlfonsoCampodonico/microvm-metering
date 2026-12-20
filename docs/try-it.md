@@ -35,7 +35,7 @@ jailer only creates a per-VM cgroup when at least one `--cgroup` limit is set:
 
 ```bash
 sudo mvmeter-agent --cgroup-root /sys/fs/cgroup/firecracker \
-  --identity-dir /run/mvmeter/identity --ledger /var/lib/mvmeter/intervals.jsonl &
+  --identity-dir /run/mvmeter/identity --ledger /var/lib/mvmeter/intervals.db &
 
 # Per VM, before boot:
 echo '{"tenant":"acme","session":"sess-1","vcpus":2,"mem_mib":1024,"tap":"tap-vm1"}' \
@@ -82,7 +82,7 @@ VMM in a cgroup of the same name (Cloud Hypervisor doesn't create one):
 sudo mvmeter-agent --runtimes firecracker,cloud-hypervisor \
   --ch-events-dir /run/mvmeter/cloud-hypervisor \
   --ch-cgroup-root /sys/fs/cgroup/cloud-hypervisor \
-  --identity-dir /run/mvmeter/identity --ledger /var/lib/mvmeter/intervals.jsonl &
+  --identity-dir /run/mvmeter/identity --ledger /var/lib/mvmeter/intervals.db &
 
 sudo mkdir -p /sys/fs/cgroup/cloud-hypervisor/vm2
 echo $$ | sudo tee /sys/fs/cgroup/cloud-hypervisor/vm2/cgroup.procs

@@ -9,6 +9,9 @@ format follows the `--ledger` path, for both `mvmeter-agent` and `mvmeter`:
 | anything else | JSON lines, one interval per line |
 | `-` | JSON lines on stdout (agent) or stdin (CLI) |
 
+The default, for both, is `/var/lib/mvmeter/intervals.db` (SQLite). Pass a
+`.jsonl` path to keep JSON lines.
+
 Cost records are never stored. They are derived from intervals and the price
 model, so new prices need no migration.
 
