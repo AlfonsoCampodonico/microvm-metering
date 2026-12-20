@@ -170,3 +170,19 @@ fn ledger_id_is_stable_per_file_and_new_for_a_new_file() {
     std::fs::remove_file(&path).unwrap();
     assert_ne!(SqliteLedger::open(&path).unwrap().ledger_id().unwrap(), id);
 }
+
+#[test]
+fn finds_a_sandboxs_first_interval() {
+    let mut db = SqliteLedger::in_memory().unwrap();
+    // Inserted out of order: b-2 starts earliest, b-3 ties with b-1.
+    db.append_all(&[
+        iv("b-1", "b", 2_000, 3_000),
+        iv("b-2", "b", 1_000, 2_000),
+        iv("b-3", "b", 1_000, 1_000),
+        iv("c-1", "c", 0, 5_000),
+    ])
+    .unwrap();
+    assert_eq!(db.first_interval_id("b").unwrap().as_deref(), Some("b-2"));
+    assert_eq!(db.first_interval_id("c").unwrap().as_deref(), Some("c-1"));
+    assert_eq!(db.first_interval_id("nope").unwrap(), None);
+}

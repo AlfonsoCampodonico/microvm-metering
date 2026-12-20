@@ -186,6 +186,21 @@ impl SqliteLedger {
         rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
     }
 
+    /// ID of the sandbox's first interval (earliest start, then earliest
+    /// insert), the one `PriceModel::price_all` applies `minimum_secs` to.
+    /// Lets a reader that sees only new rows price them as a full read would.
+    pub fn first_interval_id(&self, sandbox_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT interval_id FROM intervals WHERE sandbox_id = ?1
+                 ORDER BY start_ms, seq LIMIT 1",
+                [sandbox_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// A random ID created with the ledger file. A replaced or recreated
     /// ledger gets a new one, so a reader that keeps a `seq` cursor knows
     /// to start over instead of skipping the new file's first rows.
