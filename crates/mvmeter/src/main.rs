@@ -1,6 +1,7 @@
 //! `mvmeter`: price and summarize a ledger of usage intervals.
 
 mod checkpoint;
+mod fleet;
 mod http;
 mod tls;
 
@@ -114,7 +115,22 @@ enum Cmd {
         require_post_quantum: bool,
         #[command(flatten)]
         dims: Dims,
+        /// Node name reported on /v1/node; must match the agent's --node.
+        /// Defaults to the hostname.
+        #[arg(long, env = "NODE_NAME")]
+        node: Option<String>,
+        /// Cloud instance ID reported on /v1/node, to match bill lines.
+        /// Read from the DMI asset tag on AWS Nitro when not given.
+        #[arg(long, env = "MVMETER_INSTANCE_ID")]
+        instance_id: Option<String>,
+        /// Don't serve /v1/node and /v1/intervals (the fleet aggregator's
+        /// pull API). They are on by default for SQLite ledgers.
+        #[arg(long)]
+        no_fleet_api: bool,
     },
+    /// Fleet aggregator: pull node ledgers, allocate shared cost, reconcile
+    /// with the cloud bill. See docs/fleet.md.
+    Fleet(fleet::FleetArgs),
 }
 
 #[derive(clap::Args)]
@@ -256,6 +272,9 @@ fn main() -> anyhow::Result<()> {
         tls_key,
         tls_client_ca,
         require_post_quantum,
+        node,
+        instance_id,
+        no_fleet_api,
     } = &cli.cmd
     {
         if window_ms.is_some() {
@@ -278,7 +297,16 @@ fn main() -> anyhow::Result<()> {
         // `http::serve` takes an `Fn` and handles one scrape at a time, so
         // the borrow never overlaps.
         let state = RefCell::new((follower, Accumulator::new(&model, &dims.dims.0)));
-        return http::serve(listen, tls, || {
+        let api = if !no_fleet_api && LedgerFormat::detect(&cli.ledger) == LedgerFormat::Sqlite {
+            Some(fleet::NodeApi::open(
+                &cli.ledger,
+                node.clone().unwrap_or_else(hostname),
+                instance_id.clone(),
+            )?)
+        } else {
+            None
+        };
+        let metrics = || -> anyhow::Result<String> {
             let mut guard = state.borrow_mut();
             let (follower, acc) = &mut *guard;
             let batch = match follower_poll(follower)? {
@@ -291,7 +319,17 @@ fn main() -> anyhow::Result<()> {
             };
             acc.add(&batch);
             Ok(prometheus::render(acc.snapshot()))
+        };
+        return http::serve_routes(listen, tls, |path, query| match path {
+            "/metrics" => Some(metrics().map(|body| http::Reply {
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                body,
+            })),
+            _ => api.as_ref()?.route(path, query),
         });
+    }
+    if let Cmd::Fleet(args) = &cli.cmd {
+        return fleet::run(args, &model, cli.rates.as_deref(), window_ms);
     }
     if let Cmd::Export {
         push,
@@ -320,7 +358,7 @@ fn main() -> anyhow::Result<()> {
     let (intervals, costs) = load()?;
 
     match &cli.cmd {
-        Cmd::Serve { .. } | Cmd::Import { .. } => unreachable!(),
+        Cmd::Serve { .. } | Cmd::Import { .. } | Cmd::Fleet(_) => unreachable!(),
         Cmd::Export {
             format,
             dims,
@@ -808,6 +846,12 @@ fn pct(known: bool, ratio: f64) -> String {
 
 fn usd(v: f64) -> String {
     format!("${v:.6}")
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into())
 }
 
 fn now_ms() -> u64 {

@@ -11,25 +11,58 @@ use std::{
 
 use anyhow::{bail, Context};
 
+/// A response body and its content type.
+pub struct Reply {
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+impl Reply {
+    pub fn json(body: String) -> Self {
+        Reply {
+            content_type: "application/json",
+            body,
+        }
+    }
+}
+
 /// Serve `GET /metrics` on `listen` forever, calling `render` per scrape.
 /// With `tls`, every connection is HTTPS. Requests are handled one at a
 /// time, which is plenty for a scraper.
+#[cfg(test)]
 pub fn serve(
     listen: &str,
-    mut tls: Option<crate::tls::Reloader>,
+    tls: Option<crate::tls::Reloader>,
     render: impl Fn() -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
+    serve_routes(listen, tls, |path, _query| {
+        (path == "/metrics").then(|| {
+            render().map(|body| Reply {
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                body,
+            })
+        })
+    })
+}
+
+/// Serve GET requests on `listen` forever. `route` gets the path and the
+/// raw query string and returns `None` for a 404. `/healthz` is built in.
+pub fn serve_routes(
+    listen: &str,
+    mut tls: Option<crate::tls::Reloader>,
+    route: impl Fn(&str, &str) -> Option<anyhow::Result<Reply>>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("binding {listen}"))?;
     let scheme = if tls.is_some() { "https" } else { "http" };
-    eprintln!("mvmeter: serving metrics on {scheme}://{listen}/metrics");
+    eprintln!("mvmeter: serving on {scheme}://{listen}");
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let result = match tls.as_mut() {
-            None => handle(stream, &render),
+            None => handle(stream, &route),
             Some(r) => match rustls::ServerConnection::new(r.config()) {
-                Ok(conn) => handle(rustls::StreamOwned::new(conn, stream), &render),
+                Ok(conn) => handle(rustls::StreamOwned::new(conn, stream), &route),
                 Err(e) => Err(e.into()),
             },
         };
@@ -43,35 +76,36 @@ pub fn serve(
 
 fn handle<S: Read + Write>(
     mut stream: S,
-    render: &impl Fn() -> anyhow::Result<String>,
+    route: &impl Fn(&str, &str) -> Option<anyhow::Result<Reply>>,
 ) -> anyhow::Result<()> {
-    let path = read_request_path(&mut stream)?;
-    let (status, ctype, body) = match path.as_str() {
-        "/metrics" => match render() {
-            Ok(b) => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", b),
-            Err(e) => {
-                eprintln!("mvmeter: scrape failed: {e:#}");
-                (
-                    "500 Internal Server Error",
-                    "text/plain",
-                    format!("{e:#}\n"),
-                )
-            }
-        },
-        "/healthz" => ("200 OK", "text/plain", "ok\n".into()),
-        _ => ("404 Not Found", "text/plain", "try /metrics\n".into()),
+    let target = read_request_target(&mut stream)?;
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (status, ctype, body) = match (path, route(path, query)) {
+        ("/healthz", _) => ("200 OK", "text/plain", "ok\n".into()),
+        (_, Some(Ok(r))) => ("200 OK", r.content_type, r.body),
+        (_, Some(Err(e))) => {
+            eprintln!("mvmeter: {path} failed: {e:#}");
+            (
+                "500 Internal Server Error",
+                "text/plain",
+                format!("{e:#}\n"),
+            )
+        }
+        (_, None) => ("404 Not Found", "text/plain", "not found\n".into()),
     };
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
+    stream.write_all(body.as_bytes())?;
     stream.flush()?;
     Ok(())
 }
 
-/// Read the request line and headers; return the path without query string.
-fn read_request_path(stream: &mut impl Read) -> anyhow::Result<String> {
+/// Read the request line and headers; return the request target (path and
+/// query string).
+fn read_request_target(stream: &mut impl Read) -> anyhow::Result<String> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -83,7 +117,16 @@ fn read_request_path(stream: &mut impl Read) -> anyhow::Result<String> {
             break;
         }
     }
-    Ok(path.split('?').next().unwrap_or("/").to_string())
+    Ok(path)
+}
+
+/// Parse `a=1&b=2` (no percent-decoding; our parameters are numbers).
+pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
 }
 
 /// Where and how to push (OTLP/HTTP JSON or CloudEvents).
@@ -143,14 +186,12 @@ pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
     post(opts, "application/json", body)
 }
 
-/// POST `body` with the given content type. Returns the status code; errors
-/// on anything other than 2xx. Honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`.
-pub fn post(opts: &PushOptions, content_type: &str, body: &str) -> anyhow::Result<u16> {
+/// A client with the TLS settings in `opts` (`opts.endpoint` is ignored).
+fn agent(opts: &PushOptions, url: &str) -> anyhow::Result<ureq::Agent> {
     use ureq::tls::{parse_pem, ClientCert, PemItem, RootCerts, TlsConfig};
 
-    let url = &opts.endpoint;
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        bail!("endpoint must start with http:// or https://");
+        bail!("{url}: URL must start with http:// or https://");
     }
     let mut tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(crate::tls::provider(opts.pq_only)));
@@ -186,12 +227,19 @@ pub fn post(opts: &PushOptions, content_type: &str, body: &str) -> anyhow::Resul
             .with_context(|| format!("parsing {}", key_path.display()))?;
         tls = tls.client_cert(Some(ClientCert::new_with_certs(&chain, key)));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    Ok(ureq::Agent::config_builder()
         .tls_config(tls.build())
         .timeout_global(Some(opts.timeout))
         .http_status_as_error(false)
         .build()
-        .into();
+        .into())
+}
+
+/// POST `body` with the given content type. Returns the status code; errors
+/// on anything other than 2xx. Honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`.
+pub fn post(opts: &PushOptions, content_type: &str, body: &str) -> anyhow::Result<u16> {
+    let url = &opts.endpoint;
+    let agent = agent(opts, url)?;
     let mut req = agent.post(url).header("Content-Type", content_type);
     for (k, v) in &opts.headers {
         req = req.header(k, v);
@@ -205,6 +253,28 @@ pub fn post(opts: &PushOptions, content_type: &str, body: &str) -> anyhow::Resul
         bail!("{url} answered {status}: {}", text.trim());
     }
     Ok(status)
+}
+
+/// GET `url` with the TLS settings and headers in `opts` and return the
+/// body. Errors on anything other than 2xx.
+pub fn get(opts: &PushOptions, url: &str) -> anyhow::Result<String> {
+    let agent = agent(opts, url)?;
+    let mut req = agent.get(url);
+    for (k, v) in &opts.headers {
+        req = req.header(k, v);
+    }
+    let mut resp = req.call().with_context(|| format!("fetching {url}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .with_config()
+        .limit(512 * 1024 * 1024)
+        .read_to_string()
+        .with_context(|| format!("reading {url}"))?;
+    if !(200..300).contains(&status) {
+        bail!("{url} answered {status}: {}", text.trim());
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
