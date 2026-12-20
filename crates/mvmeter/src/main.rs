@@ -479,7 +479,10 @@ fn print_what_if(by: By, intervals: &[UsageInterval], costs: &[CostRecord], poli
         g.rollup.add(i, c);
         g.sandboxes.insert(i.sandbox_id.clone());
     }
+    let (mut runs, mut measured) = (0usize, 0usize);
     for e in whatif::estimate(intervals, costs, policy) {
+        runs += 1;
+        measured += e.exact as usize;
         let g = groups.entry(by.key(&intervals[e.first])).or_default();
         g.acted.0 += (e.saved_secs.0 > 0.0) as u64;
         g.acted.1 += (e.saved_secs.1 > 0.0) as u64;
@@ -526,19 +529,34 @@ fn print_what_if(by: By, intervals: &[UsageInterval], costs: &[CostRecord], poli
         usd(total)
     );
     let pct = |v: f64| if total > 0.0 { v / total * 100.0 } else { 0.0 };
+    let doing = match policy.action {
+        whatif::Action::Pause => "Pausing",
+        whatif::Action::Snapshot => "Snapshotting",
+    };
     println!();
+    if runs > 0 && measured == runs {
+        println!(
+            "{doing} after {}s idle would have saved {} ({:.1}% of total).",
+            policy.after_secs,
+            usd(high),
+            pct(high)
+        );
+        println!("Measured from the agent's idle samples ({runs} runs).");
+        return;
+    }
     println!(
-        "{} after {}s idle would have saved {} to {} ({:.1}% to {:.1}% of total).",
-        match policy.action {
-            whatif::Action::Pause => "Pausing",
-            whatif::Action::Snapshot => "Snapshotting",
-        },
+        "{doing} after {}s idle would have saved {} to {} ({:.1}% to {:.1}% of total).",
         policy.after_secs,
         usd(low),
         usd(high),
         pct(low),
         pct(high)
     );
+    if measured > 0 {
+        println!(
+            "{measured} of {runs} runs measured from the agent's idle samples; the rest are estimated:"
+        );
+    }
     println!(
         "Low: only runs under {}% CPU count as idle. High: each run's idle time came in one stretch.",
         policy.idle_below * 100.0

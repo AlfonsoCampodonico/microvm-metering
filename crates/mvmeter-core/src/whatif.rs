@@ -10,6 +10,10 @@
 //!   `idle_below`, 5% by default) would have been paused; busier runs save
 //!   nothing.
 //!
+//! When every interval of a run carries idle stretches from the agent's
+//! sampler ([`crate::idle`]), the run's saving is measured instead: each
+//! stretch saves what is left of it after the timeout, and low = high.
+//!
 //! A *run* is a sandbox's consecutive `running` intervals (split only by
 //! agent restarts and the like), merged so a split does not hide idle time.
 //! A real pause or snapshot ends a run, so what is already paused is never
@@ -23,7 +27,7 @@
 
 use std::str::FromStr;
 
-use crate::{CostRecord, SandboxState, UsageInterval};
+use crate::{idle, CostRecord, SandboxState, UsageInterval};
 
 /// What the timeout does to an idle sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +100,9 @@ pub struct RunEstimate {
     pub saved_secs: (f64, f64),
     /// Cost it would have saved, low and high end.
     pub saved: (f64, f64),
+    /// Every interval of the run had idle stretches from the agent's
+    /// sampler, so low and high are the same, measured figure.
+    pub exact: bool,
 }
 
 /// Estimate `policy` over `intervals` priced as `costs` (same order).
@@ -167,9 +174,24 @@ fn estimate_run(
     } else {
         0.0
     };
-    let idle = wall * (1.0 - active);
-    let high = (idle - p.after_secs).max(0.0);
-    let low = if active < p.idle_below { high } else { 0.0 };
+    let sampled: Option<Vec<_>> = run
+        .iter()
+        .map(|&i| intervals[i].resources.idle.as_ref())
+        .collect();
+    let after_ms = (p.after_secs * 1000.0).round() as u64;
+    let exact = sampled.and_then(|parts| idle::saved_ms(parts, after_ms));
+    let (low, high) = match exact {
+        Some(ms) => {
+            let s = (ms as f64 / 1000.0).min(wall);
+            (s, s)
+        }
+        None => {
+            let idle = wall * (1.0 - active);
+            let high = (idle - p.after_secs).max(0.0);
+            let low = if active < p.idle_below { high } else { 0.0 };
+            (low, high)
+        }
+    };
     let per_sec = saveable / wall;
     Some(RunEstimate {
         first,
@@ -178,6 +200,7 @@ fn estimate_run(
         active_ratio: active,
         saved_secs: (low, high),
         saved: (low * per_sec, high * per_sec),
+        exact: exact.is_some(),
     })
 }
 
@@ -279,6 +302,55 @@ mod tests {
                 ("b".into(), 40.0, 10.0),
             ]
         );
+    }
+
+    fn stretches(v: &[u64], starts: bool, ends: bool) -> Option<crate::IdleStretches> {
+        Some(crate::IdleStretches {
+            sample_ms: 1000,
+            below_permille: 50,
+            min_ms: 1000,
+            stretches_ms: v.to_vec(),
+            starts_idle: starts,
+            ends_idle: ends,
+        })
+    }
+
+    #[test]
+    fn sampled_runs_are_exact() {
+        // 100 s at 50%, but the idle half came as one 50 s stretch.
+        let mut a = iv("a", SandboxState::Running, 0, 100, 50.0);
+        a.resources.idle = stretches(&[50_000], false, false);
+        // Same CPU, idle spread as ten 5 s stretches: nothing to save.
+        let mut b = iv("b", SandboxState::Running, 0, 100, 50.0);
+        b.resources.idle = stretches(&[5_000; 10], false, false);
+        let ivs = vec![a, b];
+        let est = estimate(&ivs, &price(&ivs), &pause30());
+        assert!(est[0].exact && est[1].exact);
+        assert_eq!(est[0].saved_secs, (20.0, 20.0));
+        assert_eq!(est[1].saved_secs, (0.0, 0.0));
+    }
+
+    #[test]
+    fn sampled_stretches_join_across_restart_splits() {
+        let mut a = iv("a", SandboxState::Running, 0, 40, 0.0);
+        a.resources.idle = stretches(&[20_000], false, true);
+        let mut b = iv("a", SandboxState::Running, 40, 80, 0.0);
+        b.resources.idle = stretches(&[25_000], true, false);
+        let ivs = vec![a, b];
+        let e = &estimate(&ivs, &price(&ivs), &pause30())[0];
+        assert!(e.exact);
+        assert_eq!(e.saved_secs, (15.0, 15.0));
+    }
+
+    #[test]
+    fn a_run_with_an_unsampled_interval_falls_back_to_the_range() {
+        let mut a = iv("a", SandboxState::Running, 0, 50, 25.0);
+        a.resources.idle = stretches(&[25_000], false, false);
+        let b = iv("a", SandboxState::Running, 50, 100, 25.0); // agent down
+        let ivs = vec![a, b];
+        let e = &estimate(&ivs, &price(&ivs), &pause30())[0];
+        assert!(!e.exact);
+        assert_eq!(e.saved_secs, (0.0, 20.0));
     }
 
     #[test]
