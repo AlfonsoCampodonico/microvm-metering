@@ -124,3 +124,49 @@ fn refuses_newer_schema() {
     drop(c);
     assert!(SqliteLedger::open(&path).is_err());
 }
+
+#[test]
+fn pages_follow_seq_and_stop_at_limit() {
+    let mut db = SqliteLedger::in_memory().unwrap();
+    for n in 0..5 {
+        db.append(&iv(&format!("i{n}"), "vm", n * 10, n * 10 + 10))
+            .unwrap();
+    }
+    let p = db.read_page(0, 2).unwrap();
+    assert_eq!(p.intervals.len(), 2);
+    assert_eq!((p.next, p.max), (2, 5));
+    let p = db.read_page(p.next, 10).unwrap();
+    assert_eq!(p.intervals.len(), 3);
+    assert_eq!(p.intervals[0].interval_id, "i2");
+    assert_eq!(p.next, 5);
+    let p = db.read_page(5, 10).unwrap();
+    assert!(p.intervals.is_empty());
+    assert_eq!(p.next, 5);
+}
+
+#[test]
+fn overlap_reads_include_intervals_crossing_the_edges() {
+    let mut db = SqliteLedger::in_memory().unwrap();
+    db.append(&iv("before", "vm", 0, 100)).unwrap();
+    db.append(&iv("crosses", "vm", 90, 210)).unwrap();
+    db.append(&iv("inside", "vm", 120, 150)).unwrap();
+    db.append(&iv("after", "vm", 200, 300)).unwrap();
+    let ids: Vec<_> = db
+        .read_overlapping(100, 200)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.interval_id)
+        .collect();
+    assert_eq!(ids, ["crosses", "inside"]);
+}
+
+#[test]
+fn ledger_id_is_stable_per_file_and_new_for_a_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let id = SqliteLedger::open(&path).unwrap().ledger_id().unwrap();
+    assert_eq!(id.len(), 32);
+    assert_eq!(SqliteLedger::open(&path).unwrap().ledger_id().unwrap(), id);
+    std::fs::remove_file(&path).unwrap();
+    assert_ne!(SqliteLedger::open(&path).unwrap().ledger_id().unwrap(), id);
+}

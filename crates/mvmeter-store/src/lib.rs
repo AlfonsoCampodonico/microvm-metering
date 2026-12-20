@@ -19,7 +19,8 @@ mod sqlite;
 use std::{fmt, io, path::Path};
 
 pub use jsonl::{parse_jsonl, JsonlTail};
-pub use sqlite::SqliteLedger;
+pub use rusqlite;
+pub use sqlite::{Page, SqliteLedger};
 
 use mvmeter_core::UsageInterval;
 

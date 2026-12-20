@@ -25,7 +25,22 @@ CREATE TABLE IF NOT EXISTS intervals (
 CREATE INDEX IF NOT EXISTS intervals_end_ms ON intervals (end_ms);
 CREATE INDEX IF NOT EXISTS intervals_sandbox ON intervals (sandbox_id, start_ms);
 CREATE INDEX IF NOT EXISTS intervals_session ON intervals (session);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('ledger_id', lower(hex(randomblob(16))));
 ";
+
+/// One page of [`SqliteLedger::read_page`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Page {
+    pub intervals: Vec<UsageInterval>,
+    /// `seq` of the last interval in `intervals`: the cursor for the next page.
+    pub next: i64,
+    /// Highest `seq` in the ledger when the page was read.
+    pub max: i64,
+}
 
 /// SQLite interval ledger.
 ///
@@ -130,6 +145,67 @@ impl SqliteLedger {
             .map(|b| Ok(serde_json::from_str(&b?)?))
             .collect::<Result<Vec<_>>>()?;
         Ok((out, max))
+    }
+
+    /// Up to `limit` intervals inserted after `seq`, oldest first, with the
+    /// `seq` of the last one returned (`seq` itself if none) and the highest
+    /// `seq` in the ledger. Fetch again from the returned cursor until it
+    /// reaches the maximum.
+    pub fn read_page(&self, seq: i64, limit: u32) -> Result<Page> {
+        let max: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM intervals", [], |r| {
+                    r.get(0)
+                })?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, body FROM intervals WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![seq, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut intervals = Vec::new();
+        let mut next = seq;
+        for row in rows {
+            let (s, body) = row?;
+            intervals.push(serde_json::from_str(&body)?);
+            next = s;
+        }
+        Ok(Page {
+            intervals,
+            next,
+            max,
+        })
+    }
+
+    /// Every interval that overlaps `[from_ms, to_ms)`.
+    pub fn read_overlapping(&self, from_ms: u64, to_ms: u64) -> Result<Vec<UsageInterval>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT body FROM intervals WHERE end_ms > ?1 AND start_ms < ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([to_i64(from_ms), to_i64(to_ms)], |r| r.get::<_, String>(0))?;
+        rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
+    }
+
+    /// A random ID created with the ledger file. A replaced or recreated
+    /// ledger gets a new one, so a reader that keeps a `seq` cursor knows
+    /// to start over instead of skipping the new file's first rows.
+    pub fn ledger_id(&self) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'ledger_id'", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// The underlying connection, for crates that keep their own tables
+    /// next to the intervals (the fleet aggregator's cursors).
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Mutable access to the connection, for transactions.
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     /// Number of stored intervals.
