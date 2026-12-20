@@ -15,6 +15,7 @@ pub mod firecracker;
 pub mod identity;
 pub mod ledger;
 pub mod net;
+pub mod notify;
 
 pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter};
 pub use collector::Collector;

@@ -1,20 +1,62 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf, sync::mpsc};
 
-use anyhow::Context;
-use clap::Parser;
+use anyhow::{bail, Context};
+use clap::{Parser, Subcommand, ValueEnum};
 use mvmeter_agent::{
-    firecracker::{CgroupWatcher, DEFAULT_CGROUP_ROOT},
+    adapter::{self, Feed},
+    cloud_hypervisor, firecracker,
     ledger::Ledger,
-    Collector, RuntimeAdapter,
+    notify::{self, Notification},
+    Collector,
 };
 
-/// Meter Firecracker microVMs on this host and append usage intervals to a ledger.
+/// Meter microVMs on this host and append usage intervals to a ledger.
 #[derive(Parser)]
-#[command(version)]
-struct Args {
-    /// cgroup v2 directory holding one child cgroup per microVM.
-    #[arg(long, default_value = DEFAULT_CGROUP_ROOT)]
+#[command(version, args_conflicts_with_subcommands = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Tell a running agent about a transition it cannot see, e.g. a
+    /// Firecracker pause made over the API socket.
+    Notify(NotifyArgs),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Runtime {
+    Firecracker,
+    CloudHypervisor,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Runtimes to watch on this host.
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "firecracker")]
+    runtimes: Vec<Runtime>,
+
+    /// cgroup v2 directory holding one child cgroup per Firecracker microVM.
+    #[arg(long, alias = "firecracker-cgroup-root", default_value = firecracker::DEFAULT_CGROUP_ROOT)]
     cgroup_root: PathBuf,
+
+    /// Directory of Cloud Hypervisor `--event-monitor` files, one
+    /// `<sandbox_id>.events` per VMM.
+    #[arg(long, default_value = cloud_hypervisor::DEFAULT_EVENTS_DIR)]
+    ch_events_dir: PathBuf,
+
+    /// cgroup v2 directory holding one child cgroup per Cloud Hypervisor VMM.
+    #[arg(long, default_value = cloud_hypervisor::DEFAULT_CGROUP_ROOT)]
+    ch_cgroup_root: PathBuf,
+
+    /// Unix socket for orchestrator-pushed events (pause, resume, snapshot,
+    /// restore). `none` turns it off.
+    #[arg(long, default_value = notify::DEFAULT_SOCKET)]
+    event_socket: PathBuf,
 
     /// Where to append intervals (JSON lines). `-` writes to stdout.
     #[arg(long, default_value = "/var/lib/mvmeter/intervals.jsonl")]
@@ -29,8 +71,55 @@ struct Args {
     node: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct NotifyArgs {
+    /// Sandbox (jailer or VM) ID.
+    sandbox_id: String,
+
+    /// What happened.
+    #[arg(value_parser = ["start", "pause", "resume", "snapshot", "restore", "stop"])]
+    event: String,
+
+    /// Runtime the sandbox belongs to.
+    #[arg(long, default_value = "firecracker")]
+    runtime: String,
+
+    /// When it happened, Unix epoch milliseconds. Defaults to now.
+    #[arg(long)]
+    at_ms: Option<u64>,
+
+    /// The sandbox's cgroup, if not `<runtime cgroup root>/<sandbox_id>`.
+    #[arg(long)]
+    cgroup: Option<PathBuf>,
+
+    /// The agent's event socket.
+    #[arg(long, default_value = notify::DEFAULT_SOCKET)]
+    socket: PathBuf,
+}
+
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Notify(args)) => notify_agent(args),
+        None => run(cli.run),
+    }
+}
+
+fn notify_agent(a: NotifyArgs) -> anyhow::Result<()> {
+    let n = Notification {
+        sandbox_id: a.sandbox_id,
+        event: a.event,
+        runtime: Some(a.runtime),
+        at_ms: Some(a.at_ms.unwrap_or_else(mvmeter_agent::now_ms)),
+        cgroup: a.cgroup,
+    };
+    notify::send(&a.socket, &n).with_context(|| format!("notifying {}", a.socket.display()))
+}
+
+fn run(args: RunArgs) -> anyhow::Result<()> {
+    if args.runtimes.is_empty() {
+        bail!("--runtimes needs at least one runtime");
+    }
     let node = args.node.unwrap_or_else(hostname);
     let mut ledger = if args.ledger.as_os_str() == "-" {
         Ledger::stdout()
@@ -38,23 +127,94 @@ fn main() -> anyhow::Result<()> {
         Ledger::open(&args.ledger)
             .with_context(|| format!("opening ledger {}", args.ledger.display()))?
     };
-    let mut adapter = CgroupWatcher::new(&args.cgroup_root)
-        .with_context(|| format!("watching {}", args.cgroup_root.display()))?;
-    let mut collector = Collector::new(node, adapter.name());
-    if let Some(dir) = args.identity_dir {
-        collector = collector.with_identity_dir(dir);
-    }
-    eprintln!("mvmeter-agent: watching {}", adapter.root().display());
 
-    while let Some(ev) = adapter.next_event()? {
-        if let Some(interval) = collector.handle(&ev) {
+    let (tx, rx) = mpsc::channel();
+    let mut runtimes: Vec<(&'static str, PathBuf)> = Vec::new();
+    for rt in &args.runtimes {
+        match rt {
+            Runtime::Firecracker => {
+                let w = firecracker::CgroupWatcher::new(&args.cgroup_root)
+                    .with_context(|| format!("watching {}", args.cgroup_root.display()))?;
+                eprintln!(
+                    "mvmeter-agent: firecracker: watching {}",
+                    w.root().display()
+                );
+                runtimes.push(("firecracker", args.cgroup_root.clone()));
+                adapter::spawn(w, tx.clone());
+            }
+            Runtime::CloudHypervisor => {
+                let w = cloud_hypervisor::EventMonitorWatcher::new(
+                    &args.ch_events_dir,
+                    &args.ch_cgroup_root,
+                )
+                .with_context(|| format!("watching {}", args.ch_events_dir.display()))?;
+                eprintln!(
+                    "mvmeter-agent: cloud-hypervisor: watching {}",
+                    w.dir().display()
+                );
+                runtimes.push(("cloud-hypervisor", args.ch_cgroup_root.clone()));
+                adapter::spawn(w, tx.clone());
+            }
+        }
+    }
+
+    if args.event_socket.as_os_str() != "none" {
+        let (first, root) = runtimes[0].clone();
+        let router = runtimes
+            .iter()
+            .skip(1)
+            .fold(notify::Router::new(first, root), |r, (rt, root)| {
+                r.with_runtime(rt, root.clone())
+            });
+        notify::serve(&args.event_socket, router, tx.clone())
+            .with_context(|| format!("binding {}", args.event_socket.display()))?;
+        eprintln!(
+            "mvmeter-agent: event socket {}",
+            args.event_socket.display()
+        );
+    }
+    drop(tx);
+
+    let mut collectors: HashMap<&'static str, Collector> = runtimes
+        .iter()
+        .map(|(rt, _)| {
+            let mut c = Collector::new(node.clone(), rt);
+            if let Some(dir) = &args.identity_dir {
+                c = c.with_identity_dir(dir);
+            }
+            (*rt, c)
+        })
+        .collect();
+
+    // Runs until an adapter stops: without it, intervals would go missing,
+    // so exit and let the supervisor restart the agent.
+    let mut stopped = None;
+    while let Ok(feed) = rx.recv() {
+        match feed {
+            Feed::Event(rt, ev) => {
+                let Some(collector) = collectors.get_mut(rt) else {
+                    continue;
+                };
+                if let Some(interval) = collector.handle(&ev) {
+                    ledger.append(&interval)?;
+                }
+            }
+            Feed::Ended(rt) => {
+                stopped = Some(rt);
+                break;
+            }
+        }
+    }
+    let now = mvmeter_agent::now_ms();
+    for collector in collectors.values_mut() {
+        for interval in collector.flush(now) {
             ledger.append(&interval)?;
         }
     }
-    for interval in collector.flush(mvmeter_agent::now_ms()) {
-        ledger.append(&interval)?;
+    match stopped {
+        Some(rt) => bail!("the {rt} adapter stopped"),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn hostname() -> String {
