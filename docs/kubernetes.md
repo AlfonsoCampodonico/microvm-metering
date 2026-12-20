@@ -30,6 +30,7 @@ agent only needs to see their cgroups and `/proc` entries. The pod uses:
 | `/sys/fs/cgroup/cloud-hypervisor` | per-VMM cgroups | `agent.cloudHypervisor.cgroupRoot` |
 | `/run/mvmeter` | event socket, identity sidecars, Cloud Hypervisor event files | `agent.runDir` |
 | `/var/lib/mvmeter` | SQLite ledger (+ `-wal`/`-shm`), shared by both containers | `agent.dataDir` |
+| `/sys/fs/cgroup/kubepods.slice` | Kata pods' cgroups (must exist; `kubepods` on cgroupfs-driver nodes) | `agent.kata.cgroupRoot` |
 | `/var/run/netns` | taps in per-VM network namespaces (`HostToContainer` propagation) | `agent.mountNetns` |
 
 `hostPID` is on because `cgroup.procs` lists host pids, and tap discovery
@@ -44,6 +45,15 @@ left out so the agent derives it from the sandbox ID.
 
 The ledger lives on the node. Deleting or upgrading the pod keeps it, and a
 restarted agent picks up running VMs as partial starts.
+
+## Kata pods
+
+`agent.runtimes: [kata]` (alone or with the others) meters pods under a Kata
+RuntimeClass; see [kata.md](kata.md). The chart then mounts the pod cgroup
+root, automounts the service account token, and creates a ClusterRole and
+binding for `pods` (list, watch) and `runtimeclasses` (get); `rbac.create:
+false` leaves RBAC to you. Class and handler patterns and the identity keys
+are under `agent.kata`.
 
 ## Prometheus
 
@@ -62,6 +72,13 @@ Each node reports only its own ledger, so sum across instances in queries:
 ```promql
 sum by (tenant) (increase(mvmeter_cost_total[1d]))
 ```
+
+## Grafana
+
+`grafana.dashboard.enabled=true` ships `dashboards/mvmeter-cost.json` as a
+ConfigMap labelled `grafana_dashboard: "1"` for the Grafana chart's sidecar
+(`grafana.dashboard.namespace` if the sidecar only watches its own
+namespace). The chart links the file rather than copying it.
 
 ## Hardening
 
@@ -83,7 +100,9 @@ agent:
 `deploy/e2e/kind-e2e.sh` builds the image, starts a kind cluster, installs the
 chart (with the ServiceMonitor CRD), and on the kind node creates sandbox
 cgroups with plain processes in them, since kind has no KVM. It checks that
-the ledger and `/metrics` show them, that a pause sent with
+the ledger and `/metrics` show them, that a pod under a `kata-fake`
+RuntimeClass (handler `runc`, with overhead) is metered by pod UID with its
+tenant annotation and an `overhead` cost while a plain pod is not, that a pause sent with
 `mvmeter-agent notify` over the host event socket splits the interval, and
 that the ledger survives a pod restart. It needs a cgroup v2 host; CI runs it
 in the `kubernetes` workflow.

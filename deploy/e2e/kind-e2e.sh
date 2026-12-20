@@ -70,8 +70,26 @@ kind load docker-image "$IMAGE" --name "$CLUSTER"
 [ "$(on_node stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] \
   || fail "kind node is not on cgroup v2; the agent needs it"
 
-log "ServiceMonitor CRD"
+log "ServiceMonitor CRD, fake Kata RuntimeClass"
 kubectl apply --server-side -f "$SM_CRD"
+# No KVM, so the "Kata" class runs plain runc; the agent only cares about the
+# class name and the pod cgroup.
+kubectl apply -f - <<'YAML'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: kata-fake
+handler: runc
+overhead:
+  podFixed:
+    cpu: 250m
+    memory: 64Mi
+YAML
+if on_node test -d /sys/fs/cgroup/kubepods.slice; then
+  KUBEPODS=/sys/fs/cgroup/kubepods.slice
+else
+  KUBEPODS=/sys/fs/cgroup/kubepods
+fi
 
 log "helm install"
 helm lint deploy/helm/mvmeter
@@ -79,10 +97,15 @@ helm upgrade --install "$RELEASE" deploy/helm/mvmeter -n "$NS" --create-namespac
   --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" \
   --set image.pullPolicy=Never \
   --set serviceMonitor.enabled=true \
+  --set 'agent.runtimes={firecracker,kata}' \
+  --set agent.kata.cgroupRoot="$KUBEPODS" \
+  --set grafana.dashboard.enabled=true \
   --set exporter.labels='tenant,sandbox,node,state' \
   --wait --timeout 3m
 kubectl -n "$NS" rollout status ds/"$RELEASE" --timeout 2m
 kubectl -n "$NS" get servicemonitor "$RELEASE" >/dev/null
+kubectl -n "$NS" get configmap "$RELEASE-dashboard" -o jsonpath='{.data.mvmeter-cost\.json}' \
+  | grep -q '"uid": "mvmeter-cost"' || fail "dashboard ConfigMap is missing the dashboard"
 wait_for 30 "the exporter" metrics
 
 log "identity sidecars"
@@ -111,6 +134,40 @@ sleep 1
 on_node sh -c "echo 1 > $ROOT/e2e-2/cgroup.kill"
 wait_for 30 "e2e-2 paused interval" in_ledger '^e2e-2 +paused'
 wait_for 30 "e2e-2 in /metrics" has_metric 'mvmeter_intervals_total\{[^}]*sandbox="e2e-2"[^}]*state="paused"'
+
+log "Kata pods: a kata-fake pod is metered, a runc pod is not"
+kubectl create namespace e2e-pods --dry-run=client -o yaml | kubectl apply -f -
+for kind in kata runc; do
+  rc=""; [ $kind = kata ] && rc="runtimeClassName: kata-fake"
+  kubectl -n e2e-pods apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $kind-pod
+  annotations:
+    mvmeter.io/tenant: $kind-e2e
+  labels:
+    mvmeter.io/session: $kind-session
+spec:
+  $rc
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: work
+      image: busybox:1.37
+      command: [sh, -c, 'i=0; while [ \$i -lt 300000 ]; do i=\$((i+1)); done; sleep 2']
+      resources:
+        limits: {cpu: "1", memory: 64Mi}
+YAML
+done
+kubectl -n e2e-pods wait pod/kata-pod pod/runc-pod --for=jsonpath='{.status.phase}'=Succeeded --timeout 3m
+KATA_UID=$(kubectl -n e2e-pods get pod kata-pod -o jsonpath='{.metadata.uid}')
+kubectl -n e2e-pods delete pod kata-pod runc-pod --wait
+wait_for 60 "kata-pod ($KATA_UID) in the ledger" in_ledger "^$KATA_UID +running +kata-session"
+wait_for 30 "kata-pod in /metrics" has_metric 'mvmeter_sandbox_seconds_total\{[^}]*sandbox="'"$KATA_UID"'"[^}]*tenant="kata-e2e"'
+metrics | grep '^mvmeter_cost_total{' | grep 'tenant="kata-e2e"' | grep -q 'component="overhead"' \
+  || fail "no overhead cost for the kata pod"
+if metrics | grep -q 'tenant="runc-e2e"'; then fail "the runc pod was metered"; fi
 
 log "ledger survives a pod restart"
 old=$(pod)
