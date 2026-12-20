@@ -2,8 +2,8 @@
 //!
 //! Timing comes from the pod's cgroup, exactly as for Firecracker: kubelet
 //! creates one cgroup v2 per pod, and with Kata's `sandbox_cgroup_only =
-//! true` (the default) the shim, the VMM, virtiofsd and every guest vCPU
-//! thread run inside it. `populated` in its `cgroup.events` flips when the
+//! true` the shim, the VMM, virtiofsd and every guest vCPU thread run
+//! inside it. `populated` in its `cgroup.events` flips when the
 //! sandbox starts and when it ends, and the pod cgroup's counters cover the
 //! whole microVM, overhead included.
 //!

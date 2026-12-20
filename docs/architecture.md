@@ -36,8 +36,11 @@ sandbox ID and its cgroup. Everything runtime-specific lives here.
   `vm.deleted` and `vmm.shutdown` are stop. Event offsets are anchored to
   wall-clock time with the file's mtime. Cloud Hypervisor creates no cgroup,
   so the orchestrator places each VMM in `<ch-cgroup-root>/<id>`.
-- *Kata (planned).* Kata on Kubernetes maps a pod sandbox to a VM; identity
-  comes from pod labels and annotations.
+- *Kata (implemented).* One sandbox per Kubernetes pod. Start and stop come
+  from kubelet's pod cgroup (inotify on `populated`); the pod list and watch
+  for the node says which pods run under a Kata RuntimeClass, who they belong
+  to (annotations and labels), their size and their pod overhead. See
+  [kata.md](kata.md).
 
 Each adapter runs on its own thread and feeds one channel; the agent keeps a
 collector per runtime so every interval records where it ran. If an adapter

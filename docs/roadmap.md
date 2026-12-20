@@ -24,6 +24,12 @@ Each milestone ends with something you can demo.
    - Exit: the cluster total matches the cloud bill within 5%.
 4. **M3: Kubernetes and Kata.** RuntimeClass-aware adapter, pod-overhead
    accounting, identity from pod labels and annotations.
+   - Done: `--runtimes kata` (pod cgroups + pod list/watch, class name or
+     handler match), identity from annotations and labels, workload size
+     from limits or requests, `spec.overhead` recorded and priced as its own
+     `overhead` component. See [kata.md](kata.md).
+   - To do: chart values and RBAC for `kata`, a kind e2e with a fake Kata
+     RuntimeClass, and a check on a real Kata node.
    - Exit: runs as a DaemonSet with a Helm chart.
 5. **M4: Token join and v0.1.** Join OTel GenAI spans by session, a Grafana
    board, docs.

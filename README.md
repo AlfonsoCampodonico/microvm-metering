@@ -94,6 +94,12 @@ line to `/run/mvmeter/events.sock`). Cloud Hypervisor needs no help: add
 `--runtimes firecracker,cloud-hypervisor` and start each VMM with
 `--event-monitor path=/run/mvmeter/cloud-hypervisor/<id>.events`.
 
+On Kubernetes, `--runtimes kata` meters pods under a Kata RuntimeClass: start
+and stop from the pod cgroup, identity from pod annotations or labels
+(`mvmeter.io/tenant`, `mvmeter.io/session`, `mvmeter.io/task`), and the
+RuntimeClass's pod overhead as its own cost line. See
+[docs/kata.md](docs/kata.md).
+
 Prices come from a price model file: per-node rate cards, billing rounding
 and minimums, and per-tenant discounts. A bare rate card works too. See
 [docs/data-model.md](docs/data-model.md#price-model) and
