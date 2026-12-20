@@ -154,3 +154,57 @@ fn missing_controllers_read_as_zero() {
     assert_eq!(i.resources.net_rx_bytes, 0);
     assert!(i.flags.is_empty());
 }
+
+#[test]
+fn taps_opened_after_start_are_found_before_stop() {
+    let cg = tempfile::tempdir().unwrap();
+    let proc_root = tempfile::tempdir().unwrap();
+    write_cpu_only(cg.path(), 0);
+    fs::write(cg.path().join("cgroup.procs"), "4242\n").unwrap();
+    let pid = proc_root.path().join("4242");
+    fs::create_dir_all(pid.join("fd")).unwrap();
+    fs::create_dir_all(pid.join("fdinfo")).unwrap();
+    fs::create_dir_all(pid.join("net")).unwrap();
+    let net_dev = |rx: u64, tx: u64| {
+        format!(
+            "Inter-|   Receive                                                |  Transmit\n \
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+             tap-1: {rx} 1 0 0 0 0 0 0 {tx} 1 0 0 0 0 0 0\n"
+        )
+    };
+    fs::write(pid.join("net/dev"), net_dev(0, 0)).unwrap();
+
+    let mut c = Collector::new("node-a", "firecracker").with_proc_root(proc_root.path());
+    c.handle(&ev(LifecycleKind::Start, 1_000, cg.path()));
+    // The VMM has not opened its tap yet.
+    assert_eq!(c.discover_taps(1_500), 1);
+
+    // Guest NIC configured: Firecracker now holds the tap.
+    std::os::unix::fs::symlink("/dev/net/tun", pid.join("fd/7")).unwrap();
+    fs::write(pid.join("fdinfo/7"), "pos:\t0\nflags:\t02\niff:\ttap-1\n").unwrap();
+    assert_eq!(c.discover_taps(2_000), 0);
+
+    // Traffic, then the VMM exits and its descriptors are gone.
+    fs::write(pid.join("net/dev"), net_dev(7_000, 900)).unwrap();
+    fs::remove_file(pid.join("fd/7")).unwrap();
+    write_cpu_only(cg.path(), 10);
+    let i = c
+        .handle(&ev(LifecycleKind::Stop, 3_000, cg.path()))
+        .unwrap();
+    assert_eq!(i.state, SandboxState::Running);
+    assert_eq!(i.resources.net_tx_bytes, 7_000);
+    assert_eq!(i.resources.net_rx_bytes, 900);
+}
+
+#[test]
+fn tap_search_gives_up_after_the_deadline() {
+    let cg = tempfile::tempdir().unwrap();
+    write_cpu_only(cg.path(), 0);
+    let mut c = Collector::new("node-a", "firecracker").with_proc_root("/nonexistent");
+    c.handle(&ev(LifecycleKind::Start, 1_000, cg.path()));
+    assert_eq!(c.searching_taps(), 1);
+    assert_eq!(
+        c.discover_taps(1_000 + mvmeter_agent::collector::TAP_SEARCH_MS + 1),
+        0
+    );
+}

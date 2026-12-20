@@ -1,4 +1,11 @@
-use std::{collections::HashMap, path::PathBuf, sync::mpsc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const TAP_SEARCH_EVERY: Duration = Duration::from_secs(1);
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -189,20 +196,44 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     // Runs until an adapter stops: without it, intervals would go missing,
     // so exit and let the supervisor restart the agent.
     let mut stopped = None;
-    while let Ok(feed) = rx.recv() {
+    let mut last_search = Instant::now();
+    loop {
+        // While some sandbox's taps are still unknown, wake at least once a
+        // second to look for them; otherwise just wait for the next event.
+        let searching = collectors.values().any(|c| c.searching_taps() > 0);
+        let feed = if searching {
+            let wait = TAP_SEARCH_EVERY.saturating_sub(last_search.elapsed());
+            match rx.recv_timeout(wait) {
+                Ok(feed) => Some(feed),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(feed) => Some(feed),
+                Err(_) => break,
+            }
+        };
         match feed {
-            Feed::Event(rt, ev) => {
-                let Some(collector) = collectors.get_mut(rt) else {
-                    continue;
-                };
-                if let Some(interval) = collector.handle(&ev) {
-                    ledger.append(&interval)?;
+            Some(Feed::Event(rt, ev)) => {
+                if let Some(collector) = collectors.get_mut(rt) {
+                    if let Some(interval) = collector.handle(&ev) {
+                        ledger.append(&interval)?;
+                    }
                 }
             }
-            Feed::Ended(rt) => {
+            Some(Feed::Ended(rt)) => {
                 stopped = Some(rt);
                 break;
             }
+            None => {}
+        }
+        if last_search.elapsed() >= TAP_SEARCH_EVERY {
+            let now = mvmeter_agent::now_ms();
+            for c in collectors.values_mut() {
+                c.discover_taps(now);
+            }
+            last_search = Instant::now();
         }
     }
     let now = mvmeter_agent::now_ms();

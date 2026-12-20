@@ -46,8 +46,10 @@ is the guest's `tx`. Several taps are summed.
 2. Discovery: each process in the sandbox cgroup (`cgroup.procs`) is checked
    for open `/dev/net/tun` descriptors; `/proc/<pid>/fdinfo/<fd>` names the
    interface in its `iff:` line. Firecracker opens its taps when the network
-   interface is configured, so discovery only finds them at a lifecycle event
-   after that point. A sandbox that only starts and stops needs the sidecar.
+   interface is configured, which is often after the cgroup is populated, so
+   if none are found at start the agent looks again once a second for up to
+   60 seconds. A VMM that opens its taps later than that, or a run shorter
+   than the first retry, still needs the sidecar.
 
 **Reading the counters.** With the jailer's `--netns`, the tap is not
 visible in the host's `/sys/class/net`. The agent therefore opens a

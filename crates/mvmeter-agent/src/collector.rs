@@ -52,8 +52,14 @@ pub struct Collector {
     /// Tap meters live for a whole run (start to stop), across pause and
     /// resume, because they hold the VM's network namespace open.
     nets: HashMap<String, TapMeter>,
+    /// Sandboxes whose taps were not found at start, with the time after
+    /// which [`Collector::discover_taps`] stops looking.
+    tap_search: HashMap<String, u64>,
     seq: u64,
 }
+
+/// How long after start to keep looking for taps the VMM opens late.
+pub const TAP_SEARCH_MS: u64 = 60_000;
 
 impl Collector {
     pub fn new(node: impl Into<String>, runtime: &'static str) -> Self {
@@ -64,6 +70,7 @@ impl Collector {
             net_paths: NetPaths::default(),
             open: HashMap::new(),
             nets: HashMap::new(),
+            tap_search: HashMap::new(),
             seq: 0,
         }
     }
@@ -84,6 +91,42 @@ impl Collector {
         self
     }
 
+    /// Look again for taps of recently started sandboxes that had none at
+    /// start. Firecracker opens its taps when the guest NIC is configured,
+    /// often after the cgroup is populated, and after stop the process that
+    /// held them is gone; without a look in between, a run with no pause
+    /// would have no network counters unless the sidecar names the taps.
+    /// Call it about once a second; it gives up `TAP_SEARCH_MS` after start.
+    /// Returns how many sandboxes are still being searched.
+    pub fn discover_taps(&mut self, now_ms: u64) -> usize {
+        let ids: Vec<(String, u64)> = self
+            .tap_search
+            .iter()
+            .map(|(id, d)| (id.clone(), *d))
+            .collect();
+        for (id, deadline) in ids {
+            let done = match self.open.get(&id) {
+                None => true,
+                Some(_) if self.nets.contains_key(&id) => true,
+                Some(_) if now_ms > deadline => true,
+                Some(o) => {
+                    let (cg, taps, netns) = (o.cgroup.clone(), o.taps.clone(), o.netns.clone());
+                    self.net_counters(&id, &cg, &taps, netns.as_deref())
+                        .is_some()
+                }
+            };
+            if done {
+                self.tap_search.remove(&id);
+            }
+        }
+        self.tap_search.len()
+    }
+
+    /// Sandboxes whose taps [`Collector::discover_taps`] is still looking for.
+    pub fn searching_taps(&self) -> usize {
+        self.tap_search.len()
+    }
+
     /// Number of sandboxes with an open interval.
     pub fn open_count(&self) -> usize {
         self.open.len()
@@ -98,6 +141,10 @@ impl Collector {
                 let closed = self.close(ev);
                 self.nets.remove(&ev.sandbox_id);
                 self.open_new(ev, SandboxState::Running);
+                if !self.nets.contains_key(&ev.sandbox_id) {
+                    self.tap_search
+                        .insert(ev.sandbox_id.clone(), ev.at_ms + TAP_SEARCH_MS);
+                }
                 closed
             }
             Pause => self.transition(ev, SandboxState::Paused),
@@ -106,6 +153,7 @@ impl Collector {
             Stop => {
                 let closed = self.close(ev);
                 self.nets.remove(&ev.sandbox_id);
+                self.tap_search.remove(&ev.sandbox_id);
                 closed
             }
         }
@@ -126,6 +174,7 @@ impl Collector {
                     missed_start: false,
                 })?;
                 self.nets.remove(&i.sandbox_id);
+                self.tap_search.remove(&i.sandbox_id);
                 i.flags.push("agent_shutdown".into());
                 Some(i)
             })
