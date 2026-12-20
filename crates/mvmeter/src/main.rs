@@ -4,21 +4,23 @@ mod http;
 mod tls;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, BufRead, BufReader},
-    path::PathBuf,
+    io::BufReader,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
 use mvmeter_core::{CostRecord, PriceModel, Rollup, UsageInterval};
-use mvmeter_export::{aggregate, otlp, prometheus, Dimension};
+use mvmeter_export::{aggregate, otlp, prometheus, Accumulator, Dimension};
+use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Ledger of usage intervals (JSON lines). `-` reads stdin.
+    /// Ledger of usage intervals: SQLite (`.db`, `.sqlite`, `.sqlite3`) or
+    /// JSON lines (anything else). `-` reads JSON lines from stdin.
     #[arg(
         long,
         global = true,
@@ -70,7 +72,14 @@ enum Cmd {
         #[arg(long, default_value = "mvmeter")]
         service_name: String,
     },
-    /// Serve Prometheus metrics over HTTP, re-reading the ledger per scrape.
+    /// Copy a JSON-lines ledger into the SQLite ledger given by --ledger.
+    /// Intervals already there are skipped, so it is safe to re-run.
+    Import {
+        /// JSON-lines file to read. `-` reads stdin.
+        from: PathBuf,
+    },
+    /// Serve Prometheus metrics over HTTP. Each scrape reads only the
+    /// intervals added since the last one.
     Serve {
         #[arg(long, default_value = "127.0.0.1:9464")]
         listen: String,
@@ -177,14 +186,15 @@ fn main() -> anyhow::Result<()> {
     let window_ms = cli.since.as_deref().map(parse_window_ms).transpose()?;
     let load = || -> anyhow::Result<(Vec<UsageInterval>, Vec<CostRecord>)> {
         let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
-        let intervals = read_ledger(&cli.ledger)?
-            .into_iter()
-            .filter(|i| i.end_ms >= cutoff)
-            .collect::<Vec<_>>();
+        let intervals = mvmeter_store::read(&cli.ledger, cutoff)
+            .with_context(|| format!("reading ledger {}", cli.ledger.display()))?;
         let costs = model.price_all(&intervals);
         Ok((intervals, costs))
     };
 
+    if let Cmd::Import { from } = &cli.cmd {
+        return import(&cli.ledger, from);
+    }
     if let Cmd::Serve {
         listen,
         dims,
@@ -197,6 +207,9 @@ fn main() -> anyhow::Result<()> {
         if window_ms.is_some() {
             bail!("--since would make served counters go down as the window slides; drop it");
         }
+        if cli.ledger.as_os_str() == "-" {
+            bail!("serve needs a ledger file to follow, not stdin");
+        }
         let tls = match (tls_cert, tls_key) {
             (Some(cert), Some(key)) => Some(tls::Reloader::new(tls::TlsFiles {
                 cert: cert.clone(),
@@ -206,20 +219,30 @@ fn main() -> anyhow::Result<()> {
             })?),
             _ => None,
         };
+        let follower = Follower::open(&cli.ledger)
+            .with_context(|| format!("opening ledger {}", cli.ledger.display()))?;
+        // `http::serve` takes an `Fn` and handles one scrape at a time, so
+        // the borrow never overlaps.
+        let state = RefCell::new((follower, Accumulator::new(&model, &dims.dims.0)));
         return http::serve(listen, tls, || {
-            let (is, cs) = load()?;
-            Ok(prometheus::render(&aggregate(
-                &is,
-                &cs,
-                &dims.dims.0,
-                &model.currency,
-            )))
+            let mut guard = state.borrow_mut();
+            let (follower, acc) = &mut *guard;
+            let batch = match follower_poll(follower)? {
+                Some(b) => b,
+                None => {
+                    eprintln!("mvmeter: ledger was replaced; recounting from the top");
+                    acc.reset();
+                    follower_poll(follower)?.unwrap_or_default()
+                }
+            };
+            acc.add(&batch);
+            Ok(prometheus::render(acc.snapshot()))
         });
     }
     let (intervals, costs) = load()?;
 
     match &cli.cmd {
-        Cmd::Serve { .. } => unreachable!(),
+        Cmd::Serve { .. } | Cmd::Import { .. } => unreachable!(),
         Cmd::Export {
             format,
             dims,
@@ -355,26 +378,33 @@ fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
     Ok(model)
 }
 
-fn read_ledger(path: &PathBuf) -> anyhow::Result<Vec<UsageInterval>> {
-    let reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
-        Box::new(io::stdin().lock())
-    } else {
-        Box::new(BufReader::new(
-            File::open(path).with_context(|| format!("opening ledger {}", path.display()))?,
-        ))
-    };
-    let mut out = Vec::new();
-    for (n, line) in reader.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str(&line) {
-            Ok(i) => out.push(i),
-            Err(e) => eprintln!("mvmeter: skipping line {}: {e}", n + 1),
-        }
+fn follower_poll(f: &mut Follower) -> anyhow::Result<Option<Vec<UsageInterval>>> {
+    f.poll().context("reading new ledger intervals")
+}
+
+fn import(ledger: &Path, from: &Path) -> anyhow::Result<()> {
+    if LedgerFormat::detect(ledger) != LedgerFormat::Sqlite {
+        bail!(
+            "--ledger {} is not SQLite; name it *.db to import into it",
+            ledger.display()
+        );
     }
-    Ok(out)
+    let intervals = if from.as_os_str() == "-" {
+        mvmeter_store::parse_jsonl(std::io::stdin().lock())?
+    } else {
+        let f = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
+        mvmeter_store::parse_jsonl(BufReader::new(f))?
+    };
+    let mut db = SqliteLedger::open(ledger)
+        .with_context(|| format!("opening ledger {}", ledger.display()))?;
+    let added = db.append_all(&intervals)?;
+    eprintln!(
+        "mvmeter: imported {added} of {} intervals into {} ({} already there)",
+        intervals.len(),
+        ledger.display(),
+        intervals.len() - added
+    );
+    Ok(())
 }
 
 fn parse_window_ms(s: &str) -> anyhow::Result<u64> {

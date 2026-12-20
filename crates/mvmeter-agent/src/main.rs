@@ -65,7 +65,8 @@ struct RunArgs {
     #[arg(long, default_value = notify::DEFAULT_SOCKET)]
     event_socket: PathBuf,
 
-    /// Where to append intervals (JSON lines). `-` writes to stdout.
+    /// Where to append intervals: SQLite for `.db`, `.sqlite` or `.sqlite3`,
+    /// JSON lines otherwise. `-` writes JSON lines to stdout.
     #[arg(long, default_value = "/var/lib/mvmeter/intervals.jsonl")]
     ledger: PathBuf,
 
