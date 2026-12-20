@@ -296,6 +296,7 @@ impl KataWatcher {
             partial_start: partial,
             missed_start: missed,
             meta,
+            snapshot: None,
         });
     }
 

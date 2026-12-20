@@ -9,6 +9,8 @@ const TAP_SEARCH_EVERY: Duration = Duration::from_secs(1);
 /// How long after start to wait for the adapters' startup scans before
 /// settling sandboxes carried from the last run that none of them reported.
 const SETTLE_AFTER: Duration = Duration::from_secs(2);
+/// How often to measure snapshots on disk and notice deleted ones.
+const SNAPSHOT_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -224,8 +226,18 @@ struct NotifyArgs {
     sandbox_id: String,
 
     /// What happened.
-    #[arg(value_parser = ["start", "pause", "resume", "snapshot", "restore", "stop"])]
+    #[arg(value_parser = ["start", "pause", "resume", "snapshot", "restore", "stop", "discard"])]
     event: String,
+
+    /// With `snapshot`: a file or directory the snapshot was written to, so
+    /// its storage is metered until it is deleted. Repeat for several.
+    #[arg(long = "snapshot-path")]
+    snapshot_paths: Vec<PathBuf>,
+
+    /// With `snapshot`: its size in bytes, when the agent cannot stat it
+    /// (held until `discard`, or a restore under the same ID).
+    #[arg(long)]
+    snapshot_bytes: Option<u64>,
 
     /// Runtime the sandbox belongs to.
     #[arg(long, default_value = "firecracker")]
@@ -259,6 +271,12 @@ fn notify_agent(a: NotifyArgs) -> anyhow::Result<()> {
         runtime: Some(a.runtime),
         at_ms: Some(a.at_ms.unwrap_or_else(mvmeter_agent::now_ms)),
         cgroup: a.cgroup,
+        snapshot_paths: a
+            .snapshot_paths
+            .into_iter()
+            .map(|p| std::path::absolute(&p))
+            .collect::<Result<_, _>>()?,
+        snapshot_bytes: a.snapshot_bytes,
     };
     notify::send(&a.socket, &n).with_context(|| format!("notifying {}", a.socket.display()))
 }
@@ -404,6 +422,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut settled = collectors.values().all(|c| c.carried_count() == 0);
     let mut last_search = Instant::now();
     let mut last_idle = Instant::now();
+    let mut last_snapshot_check = Instant::now();
     loop {
         // While some sandbox's taps are still unknown, wake at least once a
         // second to look for them; while carried sandboxes are unsettled,
@@ -419,6 +438,11 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         if collectors.values().any(|c| c.sampling_idle()) {
             let due = idle_every.saturating_sub(last_idle.elapsed());
+            wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
+        }
+        let snapshots = collectors.values().any(|c| c.watching_snapshots());
+        if snapshots {
+            let due = SNAPSHOT_CHECK_EVERY.saturating_sub(last_snapshot_check.elapsed());
             wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
         }
         let feed = if let Some(wait) = wait {
@@ -475,6 +499,17 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                 c.sample_idle(now);
             }
             last_idle = Instant::now();
+        }
+        if snapshots && last_snapshot_check.elapsed() >= SNAPSHOT_CHECK_EVERY {
+            let now = mvmeter_agent::now_ms();
+            for c in collectors.values_mut() {
+                for interval in c.check_snapshots(now) {
+                    ledger.append(&interval)?;
+                }
+            }
+            last_snapshot_check = Instant::now();
+        } else if !snapshots {
+            last_snapshot_check = Instant::now();
         }
     }
     // Close what is open at one instant and leave the next run what it

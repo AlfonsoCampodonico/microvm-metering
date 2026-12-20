@@ -6,7 +6,7 @@
 //! ```json
 //! {"tenant": "acme", "session": "sess_9k2", "task": "build_4411",
 //!  "labels": {"kind": "build"}, "vcpus": 2, "mem_mib": 4096, "tap": "tap-7f3a",
-//!  "netns": "/var/run/netns/vm-7f3a"}
+//!  "netns": "/var/run/netns/vm-7f3a", "snapshot_paths": ["/srv/snap/vm-7f3a"]}
 //! ```
 
 use std::{
@@ -36,6 +36,10 @@ pub struct Sidecar {
     /// Network namespace the taps live in (jailer `--netns`), when it is not
     /// the host's.
     pub netns: Option<PathBuf>,
+    /// Files or directories of the sandbox's snapshot, measured on every
+    /// `snapshot` event (see [`crate::snapshot`]).
+    #[serde(default)]
+    pub snapshot_paths: Vec<PathBuf>,
 }
 
 impl Sidecar {

@@ -56,6 +56,7 @@ fn ev(kind: LifecycleKind, at_ms: u64, cg: &Path) -> LifecycleEvent {
         partial_start: false,
         missed_start: false,
         meta: None,
+        snapshot: None,
     }
 }
 

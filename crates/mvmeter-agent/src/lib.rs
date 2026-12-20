@@ -25,6 +25,7 @@ pub mod net;
 pub mod notify;
 pub mod pod;
 pub mod shutdown;
+pub mod snapshot;
 
 pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta};
 pub use collector::{Collector, IdleSampler};

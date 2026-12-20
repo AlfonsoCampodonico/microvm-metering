@@ -20,7 +20,7 @@ use std::{
 
 use mvmeter_core::{Identity, SandboxState};
 
-use crate::adapter::SandboxMeta;
+use crate::{adapter::SandboxMeta, snapshot::Hold};
 use serde::{Deserialize, Serialize};
 
 /// Counters at the moment an interval was closed by the shutdown flush.
@@ -71,6 +71,12 @@ pub struct Carried {
     /// restart if the adapter does not send it again.
     #[serde(default)]
     pub meta: Option<SandboxMeta>,
+    /// Snapshot storage the sandbox held (see [`crate::snapshot`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Hold>,
+    /// The VMM had already exited and only the snapshot was being metered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vmm_exited: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

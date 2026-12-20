@@ -13,8 +13,14 @@
 //! Optional fields: `runtime` (default `firecracker`), `at_ms` (Unix epoch
 //! milliseconds; default: when the agent read the line) and `cgroup` (default
 //! `<runtime cgroup root>/<sandbox_id>`). `event` is one of `start`, `pause`,
-//! `resume`, `snapshot`, `restore` or `stop`. The agent answers each line with
+//! `resume`, `snapshot`, `restore`, `stop` or `discard`. The agent answers each line with
 //! `ok` or `error: <reason>`. `mvmeter-agent notify` sends one from a shell.
+//!
+//! A `snapshot` line should say where the snapshot is, so its storage is
+//! metered until it is restored or deleted (see [`crate::snapshot`]):
+//! `snapshot_paths` (files or directories the agent can stat) or, for a
+//! snapshot the agent cannot see, `snapshot_bytes`. `discard` says a
+//! snapshot is gone when the agent cannot tell on its own.
 //!
 //! Start and stop normally come from the cgroup watcher; send them here only
 //! for runtimes the agent cannot watch.
@@ -37,12 +43,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     adapter::{Feed, LifecycleEvent, LifecycleKind},
     now_ms,
+    snapshot::SnapshotRef,
 };
 
 pub const DEFAULT_SOCKET: &str = "/run/mvmeter/events.sock";
 
 /// One line on the event socket.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Notification {
     pub sandbox_id: String,
     pub event: String,
@@ -52,6 +59,12 @@ pub struct Notification {
     pub at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<PathBuf>,
+    /// On `snapshot`: files or directories the snapshot was written to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_paths: Vec<PathBuf>,
+    /// On `snapshot`: its size, when the agent cannot stat it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_bytes: Option<u64>,
 }
 
 pub fn parse_kind(s: &str) -> Option<LifecycleKind> {
@@ -63,6 +76,7 @@ pub fn parse_kind(s: &str) -> Option<LifecycleKind> {
         "snapshot" => Snapshot,
         "restore" => Restore,
         "stop" => Stop,
+        "discard" => Discard,
         _ => return None,
     })
 }
@@ -97,6 +111,16 @@ impl Router {
             return Err("invalid sandbox_id".into());
         }
         let kind = parse_kind(&n.event).ok_or_else(|| format!("unknown event {:?}", n.event))?;
+        let snapshot = SnapshotRef {
+            paths: n.snapshot_paths,
+            bytes: n.snapshot_bytes,
+        };
+        if !snapshot.is_empty() && kind != LifecycleKind::Snapshot {
+            return Err("snapshot_paths and snapshot_bytes go with a snapshot event".into());
+        }
+        if snapshot.paths.iter().any(|p| !p.is_absolute()) {
+            return Err("snapshot_paths must be absolute".into());
+        }
         let wanted = n.runtime.as_deref().unwrap_or(self.default_runtime);
         let (&runtime, root) = self
             .roots
@@ -112,6 +136,7 @@ impl Router {
                 partial_start: false,
                 missed_start: false,
                 meta: None,
+                snapshot: (!snapshot.is_empty()).then_some(snapshot),
             },
         ))
     }
@@ -225,6 +250,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_carries_its_location_and_discard_routes() {
+        let (_, ev) = router()
+            .route(
+                r#"{"sandbox_id":"a","event":"snapshot",
+                    "snapshot_paths":["/srv/snap/a"],"snapshot_bytes":10}"#,
+            )
+            .unwrap();
+        let s = ev.snapshot.unwrap();
+        assert_eq!(s.paths, vec![PathBuf::from("/srv/snap/a")]);
+        assert_eq!(s.bytes, Some(10));
+        let (_, ev) = router()
+            .route(r#"{"sandbox_id":"a","event":"discard"}"#)
+            .unwrap();
+        assert_eq!(ev.kind, LifecycleKind::Discard);
+        assert!(ev.snapshot.is_none());
+        assert!(router()
+            .route(r#"{"sandbox_id":"a","event":"pause","snapshot_bytes":1}"#)
+            .is_err());
+        assert!(router()
+            .route(r#"{"sandbox_id":"a","event":"snapshot","snapshot_paths":["rel"]}"#)
+            .is_err());
+    }
+
+    #[test]
     fn round_trips_over_a_real_socket() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("events.sock");
@@ -238,6 +287,7 @@ mod tests {
                 runtime: None,
                 at_ms: Some(7),
                 cgroup: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -256,6 +306,7 @@ mod tests {
                 runtime: None,
                 at_ms: None,
                 cgroup: None,
+                ..Default::default()
             },
         )
         .unwrap_err();

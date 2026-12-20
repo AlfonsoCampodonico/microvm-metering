@@ -198,6 +198,7 @@ impl EventMonitorWatcher {
                     partial_start: false,
                     missed_start: false,
                     meta: None,
+                    snapshot: None,
                 });
             }
         }
@@ -296,6 +297,7 @@ impl EventMonitorWatcher {
                     partial_start: false,
                     missed_start: false,
                     meta: None,
+                    snapshot: None,
                 });
             }
         }
@@ -310,6 +312,7 @@ impl EventMonitorWatcher {
                 partial_start: true,
                 missed_start: false,
                 meta: None,
+                snapshot: None,
             };
             let follow_up = match f.state {
                 VmState::Paused => Some(LifecycleKind::Pause),

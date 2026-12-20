@@ -132,6 +132,7 @@ impl CgroupWatcher {
             partial_start,
             missed_start,
             meta: None,
+            snapshot: None,
         };
         match (w.running, populated) {
             (false, true) => {
@@ -195,6 +196,7 @@ impl CgroupWatcher {
                     partial_start: false,
                     missed_start: false,
                     meta: None,
+                    snapshot: None,
                 });
             }
         }

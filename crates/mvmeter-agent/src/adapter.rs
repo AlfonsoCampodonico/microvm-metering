@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use mvmeter_core::Identity;
 
+use crate::snapshot::SnapshotRef;
+
 /// Lifecycle transitions a runtime adapter can report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleKind {
@@ -11,6 +13,9 @@ pub enum LifecycleKind {
     Snapshot,
     Restore,
     Stop,
+    /// The sandbox's snapshot was deleted (or will never be restored), so
+    /// its storage stops counting. See [`crate::snapshot`].
+    Discard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +39,9 @@ pub struct LifecycleEvent {
     /// identity sidecar and the cgroup limits. Read on `Start` and on every
     /// later transition, so an adapter that learns it late can still fill it.
     pub meta: Option<Box<SandboxMeta>>,
+    /// On `Snapshot`: where the snapshot is, or how big it is, so its
+    /// storage can be metered until it is restored or deleted.
+    pub snapshot: Option<SnapshotRef>,
 }
 
 /// Identity and allocation an adapter got from its orchestrator.

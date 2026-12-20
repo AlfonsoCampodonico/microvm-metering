@@ -25,6 +25,7 @@ fn ev(kind: LifecycleKind, at_ms: u64, cg: &Path, partial: bool) -> LifecycleEve
         partial_start: partial,
         missed_start: false,
         meta: None,
+        snapshot: None,
     }
 }
 
