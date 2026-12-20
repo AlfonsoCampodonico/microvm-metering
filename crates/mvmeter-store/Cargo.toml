@@ -1,0 +1,17 @@
+[package]
+name = "mvmeter-store"
+description = "Interval ledgers for microVM usage: JSON lines and SQLite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mvmeter-core.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

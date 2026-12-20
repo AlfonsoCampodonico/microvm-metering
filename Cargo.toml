@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mvmeter-core", "crates/mvmeter-agent", "crates/mvmeter-export", "crates/mvmeter"]
+members = ["crates/mvmeter-core", "crates/mvmeter-agent", "crates/mvmeter-export", "crates/mvmeter-store", "crates/mvmeter"]
 
 [workspace.package]
 version = "0.0.1"
@@ -12,10 +12,12 @@ rust-version = "1.85"
 [workspace.dependencies]
 mvmeter-core = { path = "crates/mvmeter-core" }
 mvmeter-export = { path = "crates/mvmeter-export" }
+mvmeter-store = { path = "crates/mvmeter-store" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 inotify = "0.11"
 libc = "0.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
