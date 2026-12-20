@@ -74,6 +74,24 @@ Run the push from cron or a Kubernetes CronJob. Counters are cumulative
 (`aggregationTemporality: 2`) with `startTimeUnixNano` at the first interval
 in the ledger, so pushing more or less often doesn't change the totals.
 
+## Post-quantum TLS
+
+Both TLS paths (`serve` and the OTLP push) use rustls with the aws-lc-rs
+backend. They offer the hybrid post-quantum key exchange **X25519MLKEM768**
+first and fall back to classical X25519/ECDHE for peers that lack it.
+Prometheus built with Go 1.24 or later, and recent OpenTelemetry Collector
+builds, negotiate X25519MLKEM768 by default.
+
+To refuse anything else, pass `--require-post-quantum` to `serve` or
+`export`. Only X25519MLKEM768 over TLS 1.3 is then accepted, so older
+scrapers or collectors fail the handshake (`NoKxGroupsInCommon` in the log).
+
+Certificates and signatures are still classical (RSA/ECDSA), which is the
+current state of the web PKI. The key exchange is what protects recorded
+traffic from later decryption.
+
+Building aws-lc-rs needs a C compiler (and CMake on some targets).
+
 ## Metrics
 
 | Prometheus | OpenTelemetry | Unit | Extra labels |

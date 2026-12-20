@@ -85,6 +85,10 @@ enum Cmd {
         /// certificate signed by it (mutual TLS).
         #[arg(long, requires = "tls_cert")]
         tls_client_ca: Option<PathBuf>,
+        /// Refuse scrapers that can't do post-quantum (X25519MLKEM768) key
+        /// exchange. Without it, post-quantum is preferred but not required.
+        #[arg(long, requires = "tls_cert")]
+        require_post_quantum: bool,
         #[command(flatten)]
         dims: Dims,
     },
@@ -109,6 +113,10 @@ struct PushArgs {
     /// PEM private key for --client-cert.
     #[arg(long, env = "OTEL_EXPORTER_OTLP_CLIENT_KEY", requires = "client_cert")]
     client_key: Option<PathBuf>,
+    /// Refuse collectors that can't do post-quantum (X25519MLKEM768) key
+    /// exchange. Without it, post-quantum is preferred but not required.
+    #[arg(long)]
+    require_post_quantum: bool,
     /// Push timeout in seconds.
     #[arg(long, default_value_t = 30)]
     timeout_secs: u64,
@@ -183,6 +191,7 @@ fn main() -> anyhow::Result<()> {
         tls_cert,
         tls_key,
         tls_client_ca,
+        require_post_quantum,
     } = &cli.cmd
     {
         if window_ms.is_some() {
@@ -193,6 +202,7 @@ fn main() -> anyhow::Result<()> {
                 cert: cert.clone(),
                 key: key.clone(),
                 client_ca: tls_client_ca.clone(),
+                pq_only: *require_post_quantum,
             })?),
             _ => None,
         };
@@ -230,6 +240,7 @@ fn main() -> anyhow::Result<()> {
                         ca_cert: push.ca_cert.clone(),
                         client_cert: push.client_cert.clone().zip(push.client_key.clone()),
                         timeout: std::time::Duration::from_secs(push.timeout_secs),
+                        pq_only: push.require_post_quantum,
                     };
                     let code = http::post_json(&opts, &body)?;
                     eprintln!(

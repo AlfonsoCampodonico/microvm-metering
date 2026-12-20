@@ -5,6 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -97,6 +98,8 @@ pub struct PushOptions {
     /// PEM client certificate chain and key, for mutual TLS.
     pub client_cert: Option<(PathBuf, PathBuf)>,
     pub timeout: Duration,
+    /// Offer only X25519MLKEM768 key exchange; see [`crate::tls::provider`].
+    pub pq_only: bool,
 }
 
 /// Parse `k=v,k2=v2`, the format of `OTEL_EXPORTER_OTLP_HEADERS`. Values may
@@ -144,7 +147,8 @@ pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         bail!("endpoint must start with http:// or https://");
     }
-    let mut tls = TlsConfig::builder();
+    let mut tls = TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::new(crate::tls::provider(opts.pq_only)));
     if let Some(path) = &opts.ca_cert {
         let pem = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let certs = parse_pem(&pem)
