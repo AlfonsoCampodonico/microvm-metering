@@ -15,7 +15,14 @@
 //! (`invoke_agent`) as well as on each model call. A usage span with a
 //! usage span below it is skipped so tokens are counted once.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use mvmeter_core::{Identity, TokenUsage};
 use serde_json::Value;
@@ -53,52 +60,93 @@ pub struct Stats {
     pub no_session: u64,
 }
 
-struct Span {
+/// One span, parsed. Opaque: build with [`parse`], use with [`resolve`].
+#[derive(Debug, Clone)]
+pub struct Span {
+    trace: String,
     id: String,
     parent: Option<String>,
     end_ms: u64,
     attrs: BTreeMap<String, Value>,
-    resource: usize,
+    resource: Arc<BTreeMap<String, Value>>,
 }
 
-/// Parse OTLP/JSON trace data and return one record per model call, in
-/// input order. Records ending before `since_ms` are dropped.
-pub fn read(input: &str, keys: &Keys, since_ms: u64) -> Result<(Vec<TokenUsage>, Stats), String> {
-    let mut resources: Vec<BTreeMap<String, Value>> = vec![];
-    let mut spans: Vec<Span> = vec![];
-    let mut seen = BTreeSet::new();
-    let mut stats = Stats::default();
+impl Span {
+    /// The trace this span belongs to (hex trace id).
+    pub fn trace(&self) -> &str {
+        &self.trace
+    }
 
+    /// `<trace_id>/<span_id>`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// A root span has no parent.
+    pub fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// Whether the span reports token usage.
+    pub fn has_usage(&self) -> bool {
+        usage(&self.attrs).is_some()
+    }
+}
+
+/// Parse OTLP/JSON trace data into spans, in input order.
+pub fn parse(input: &str) -> Result<Vec<Span>, String> {
+    let mut spans = vec![];
     for (n, doc) in serde_json::Deserializer::from_str(input)
         .into_iter::<Value>()
         .enumerate()
     {
         let doc = doc.map_err(|e| format!("document {}: {e}", n + 1))?;
         for rs in arr(&doc, "resourceSpans") {
-            resources.push(attrs(rs.get("resource").unwrap_or(&Value::Null)));
-            let r = resources.len() - 1;
+            let resource = Arc::new(attrs(rs.get("resource").unwrap_or(&Value::Null)));
             let scopes = arr(rs, "scopeSpans").chain(arr(rs, "instrumentationLibrarySpans"));
             for s in scopes.flat_map(|ss| arr(ss, "spans")) {
-                stats.spans += 1;
                 let trace = str_field(s, "traceId");
                 let id = format!("{trace}/{}", str_field(s, "spanId"));
-                if !seen.insert(id.clone()) {
-                    stats.duplicates += 1;
-                    continue;
-                }
                 let parent = Some(str_field(s, "parentSpanId"))
                     .filter(|p| !p.is_empty())
                     .map(|p| format!("{trace}/{p}"));
                 spans.push(Span {
+                    trace,
                     id,
                     parent,
                     end_ms: int(s.get("endTimeUnixNano")).unwrap_or(0) / 1_000_000,
                     attrs: attrs(s),
-                    resource: r,
+                    resource: resource.clone(),
                 });
             }
         }
     }
+    Ok(spans)
+}
+
+/// Parse OTLP/JSON trace data and return one record per model call, in
+/// input order. Records ending before `since_ms` are dropped.
+pub fn read(input: &str, keys: &Keys, since_ms: u64) -> Result<(Vec<TokenUsage>, Stats), String> {
+    Ok(resolve(&parse(input)?, keys, since_ms))
+}
+
+/// Turn spans into model calls: drop duplicates and parent totals, and
+/// find each call's identity. The spans of a trace should all be here, or
+/// identity set on spans that are missing is not found.
+pub fn resolve(input: &[Span], keys: &Keys, since_ms: u64) -> (Vec<TokenUsage>, Stats) {
+    let mut seen = BTreeSet::new();
+    let mut stats = Stats {
+        spans: input.len() as u64,
+        ..Default::default()
+    };
+    let spans: Vec<&Span> = input
+        .iter()
+        .filter(|s| {
+            let fresh = seen.insert(s.id.as_str());
+            stats.duplicates += !fresh as u64;
+            fresh
+        })
+        .collect();
 
     let by_id: HashMap<&str, usize> = spans
         .iter()
@@ -118,7 +166,7 @@ pub fn read(input: &str, keys: &Keys, since_ms: u64) -> Result<(Vec<TokenUsage>,
         }
         out
     };
-    let has_usage: Vec<bool> = spans.iter().map(|s| usage(&s.attrs).is_some()).collect();
+    let has_usage: Vec<bool> = spans.iter().map(|s| s.has_usage()).collect();
     let mut covered = vec![false; spans.len()];
     for n in (0..spans.len()).filter(|n| has_usage[*n]) {
         for a in ancestors(n) {
@@ -135,13 +183,13 @@ pub fn read(input: &str, keys: &Keys, since_ms: u64) -> Result<(Vec<TokenUsage>,
             stats.rolled_up += 1;
             continue;
         }
-        let s = &spans[n];
+        let s = spans[n];
         if s.end_ms < since_ms {
             continue;
         }
         let chain: Vec<&BTreeMap<String, Value>> = std::iter::once(&s.attrs)
             .chain(ancestors(n).into_iter().map(|a| &spans[a].attrs))
-            .chain(std::iter::once(&resources[s.resource]))
+            .chain(std::iter::once(s.resource.as_ref()))
             .collect();
         let find = |ks: &[String]| {
             chain
@@ -172,7 +220,199 @@ pub fn read(input: &str, keys: &Keys, since_ms: u64) -> Result<(Vec<TokenUsage>,
         stats.no_session += u.identity.session.is_none() as u64;
         out.push(u);
     }
-    Ok((out, stats))
+    (out, stats)
+}
+
+/// Fill in the tenant and task a model call lacks from the sandbox
+/// intervals of its session.
+pub fn join_identity(usage: &mut [TokenUsage], sessions: &SessionIndex) {
+    for u in usage {
+        sessions.fill(&mut u.identity);
+    }
+}
+
+/// Session id to the tenant and task its sandboxes carry (first seen wins).
+#[derive(Debug, Clone, Default)]
+pub struct SessionIndex(HashMap<String, (Option<String>, Option<String>)>);
+
+impl SessionIndex {
+    pub fn add(&mut self, intervals: &[mvmeter_core::UsageInterval]) {
+        for i in intervals {
+            if let Some(s) = &i.identity.session {
+                self.0
+                    .entry(s.clone())
+                    .or_insert_with(|| (i.identity.tenant.clone(), i.identity.task.clone()));
+            }
+        }
+    }
+
+    pub fn fill(&self, id: &mut Identity) {
+        let Some((tenant, task)) = id.session.as_deref().and_then(|s| self.0.get(s)) else {
+            return;
+        };
+        if id.tenant.is_none() {
+            id.tenant = tenant.clone();
+        }
+        if id.task.is_none() {
+            id.task = task.clone();
+        }
+    }
+}
+
+/// A trace being collected by a [`Follower`].
+struct Trace {
+    spans: Vec<Span>,
+    ids: BTreeSet<String>,
+    root_seen: bool,
+    last_seen: Instant,
+    /// Model calls already handed out.
+    counted: BTreeSet<String>,
+}
+
+/// Follows growing span files (JSON lines, one OTLP request per line, as
+/// the Collector's `file` exporter writes them) for a long-running server.
+///
+/// Identity often sits on the root span, which ends (and is written) after
+/// the model calls under it. So the calls of a trace are held back until its
+/// root span arrives, or until the trace has been quiet for `idle`. Spans
+/// that arrive later still count, resolved against what is kept of the
+/// trace; a trace is forgotten after `retain` of quiet.
+pub struct Follower {
+    files: Vec<FileTail>,
+    keys: Keys,
+    idle: Duration,
+    retain: Duration,
+    traces: HashMap<String, Trace>,
+}
+
+struct FileTail {
+    path: PathBuf,
+    offset: u64,
+    id: Option<(u64, u64)>,
+}
+
+impl Follower {
+    pub fn new(paths: &[PathBuf], keys: Keys, idle: Duration) -> Self {
+        Follower {
+            files: paths
+                .iter()
+                .map(|p| FileTail {
+                    path: p.clone(),
+                    offset: 0,
+                    id: None,
+                })
+                .collect(),
+            keys,
+            idle,
+            retain: Duration::from_secs(3600).max(idle * 2),
+            traces: HashMap::new(),
+        }
+    }
+
+    /// Read what was appended since the last poll and return the model calls
+    /// that are now ready. A missing file counts as empty. A file that
+    /// shrank or was replaced is read again from the top.
+    pub fn poll(&mut self, now: Instant) -> io::Result<Vec<TokenUsage>> {
+        let mut new = vec![];
+        for f in &mut self.files {
+            let text = f.read_new()?;
+            new.extend(parse(&text).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {e}", f.path.display()),
+                )
+            })?);
+        }
+        Ok(self.push(new, now))
+    }
+
+    /// Add parsed spans and return the model calls that are now ready.
+    pub fn push(&mut self, spans: Vec<Span>, now: Instant) -> Vec<TokenUsage> {
+        for s in spans {
+            let t = self.traces.entry(s.trace.clone()).or_insert_with(|| Trace {
+                spans: vec![],
+                ids: BTreeSet::new(),
+                root_seen: false,
+                last_seen: now,
+                counted: BTreeSet::new(),
+            });
+            if !t.ids.insert(s.id.clone()) {
+                continue;
+            }
+            t.root_seen |= s.is_root();
+            t.last_seen = now;
+            t.spans.push(s);
+        }
+        let mut out = vec![];
+        let (idle, retain) = (self.idle, self.retain);
+        self.traces.retain(|_, t| {
+            let quiet = now.saturating_duration_since(t.last_seen);
+            if t.root_seen || quiet >= idle {
+                let pending = t
+                    .spans
+                    .iter()
+                    .any(|s| s.has_usage() && !t.counted.contains(&s.id));
+                if pending {
+                    let (calls, _) = resolve(&t.spans, &self.keys, 0);
+                    for c in calls {
+                        if t.counted.insert(c.id.clone()) {
+                            out.push(c);
+                        }
+                    }
+                    // A parent total skipped now must stay skipped later.
+                    for s in &t.spans {
+                        if s.has_usage() {
+                            t.counted.insert(s.id.clone());
+                        }
+                    }
+                }
+            }
+            quiet < retain
+        });
+        out
+    }
+
+    /// Traces held in memory, for diagnostics.
+    pub fn traces(&self) -> usize {
+        self.traces.len()
+    }
+}
+
+impl FileTail {
+    fn read_new(&mut self) -> io::Result<String> {
+        let mut f = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e),
+        };
+        let meta = f.metadata()?;
+        let id = file_id(&meta);
+        if meta.len() < self.offset || (self.id.is_some() && id != self.id) {
+            self.offset = 0;
+        }
+        self.id = id;
+        f.seek(SeekFrom::Start(self.offset))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        // Only whole lines: the writer may be mid-line.
+        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
+            return Ok(String::new());
+        };
+        buf.truncate(end + 1);
+        self.offset += buf.len() as u64;
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 /// Input and output tokens, if the span reports either.
@@ -378,5 +618,65 @@ mod tests {
             .0
             .is_empty());
         assert!(read("{not json", &Keys::default(), 0).is_err());
+    }
+
+    #[test]
+    fn follower_holds_calls_until_the_root_span_brings_the_session() {
+        let mut f = Follower::new(&[], Keys::default(), Duration::from_secs(60));
+        let t0 = Instant::now();
+        let calls = parse(&doc(vec![], vec![call("c1", "root", 100, 10)])).unwrap();
+        assert!(f.push(calls, t0).is_empty());
+        let root = span(
+            "root",
+            "",
+            vec![kv("session.id", json!({"stringValue": "s1"}))],
+        );
+        let out = f.push(parse(&doc(vec![], vec![root])).unwrap(), t0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].identity.session.as_deref(), Some("s1"));
+        // A late call in the same trace counts once, with the session.
+        let late = parse(&doc(vec![], vec![call("c2", "root", 5, 5)])).unwrap();
+        let out = f.push(late.clone(), t0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].identity.session.as_deref(), Some("s1"));
+        assert!(f.push(late, t0).is_empty());
+    }
+
+    #[test]
+    fn follower_releases_rootless_traces_when_quiet() {
+        let mut f = Follower::new(&[], Keys::default(), Duration::from_secs(60));
+        let t0 = Instant::now();
+        let calls = parse(&doc(vec![], vec![call("c1", "gone", 100, 10)])).unwrap();
+        assert!(f.push(calls, t0).is_empty());
+        assert_eq!(f.push(vec![], t0 + Duration::from_secs(61)).len(), 1);
+        assert_eq!(f.traces(), 1);
+        assert!(f.push(vec![], t0 + Duration::from_secs(7200)).is_empty());
+        assert_eq!(f.traces(), 0);
+    }
+
+    #[test]
+    fn follower_tails_a_file_line_by_line() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("mvmeter-genai-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spans.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let mut f = Follower::new(
+            std::slice::from_ref(&path),
+            Keys::default(),
+            Duration::from_secs(60),
+        );
+        let t0 = Instant::now();
+        assert!(f.poll(t0).unwrap().is_empty()); // missing file
+        let line = doc(vec![], vec![call("c1", "", 1, 1)]);
+        let mut w = std::fs::File::create(&path).unwrap();
+        // Half a line is left for the next poll.
+        let (a, b) = line.split_at(20);
+        w.write_all(a.as_bytes()).unwrap();
+        assert!(f.poll(t0).unwrap().is_empty());
+        writeln!(w, "{b}").unwrap();
+        assert_eq!(f.poll(t0).unwrap().len(), 1);
+        assert!(f.poll(t0).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

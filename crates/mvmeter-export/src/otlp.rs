@@ -5,12 +5,12 @@
 
 use serde_json::{json, Value};
 
-use crate::{Point, Snapshot};
+use crate::{Point, Snapshot, TokenPoint};
 
 type Extra = Option<(&'static str, &'static str)>;
 
 /// One exported metric: how to name it and how to read it off a [`Point`].
-pub(crate) struct MetricDef {
+pub(crate) struct MetricDef<P: 'static = Point> {
     /// Prometheus name without the `mvmeter_` prefix.
     pub prom_name: &'static str,
     /// OpenTelemetry name.
@@ -19,7 +19,7 @@ pub(crate) struct MetricDef {
     pub help: &'static str,
     pub is_cost: bool,
     pub is_int: bool,
-    pub values: fn(&Point) -> Vec<(Extra, f64)>,
+    pub values: fn(&P) -> Vec<(Extra, f64)>,
 }
 
 pub(crate) const METRICS: &[MetricDef] = &[
@@ -124,25 +124,106 @@ pub(crate) const METRICS: &[MetricDef] = &[
     },
 ];
 
+/// Model token metrics. Their labels are the grouping labels (only tenant,
+/// session and task have values) plus `model`.
+pub(crate) const TOKEN_METRICS: &[MetricDef<TokenPoint>] = &[
+    MetricDef {
+        prom_name: "token_cost_total",
+        otel_name: "mvmeter.token.cost",
+        unit: "{currency}",
+        help: "Derived cost of model tokens, by token type.",
+        is_cost: true,
+        is_int: false,
+        values: |p| {
+            vec![
+                (Some(("type", "input")), p.cost_input),
+                (Some(("type", "cache_read")), p.cost_cache_read),
+                (Some(("type", "cache_write")), p.cost_cache_write),
+                (Some(("type", "output")), p.cost_output),
+            ]
+        },
+    },
+    MetricDef {
+        prom_name: "tokens_total",
+        otel_name: "mvmeter.token.usage",
+        unit: "{token}",
+        help: "Model tokens used, by token type. input excludes cache reads and writes.",
+        is_cost: false,
+        is_int: true,
+        values: |p| {
+            vec![
+                (Some(("type", "input")), p.input_tokens as f64),
+                (Some(("type", "cache_read")), p.cache_read_tokens as f64),
+                (Some(("type", "cache_write")), p.cache_write_tokens as f64),
+                (Some(("type", "output")), p.output_tokens as f64),
+            ]
+        },
+    },
+    MetricDef {
+        prom_name: "model_calls_total",
+        otel_name: "mvmeter.model.calls",
+        unit: "{call}",
+        help: "Model calls with token usage.",
+        is_cost: false,
+        is_int: true,
+        values: |p| vec![(None, p.calls as f64)],
+    },
+];
+
+/// Label names of token series: the grouping labels plus `model`.
+pub(crate) fn token_label_names(s: &Snapshot) -> Vec<String> {
+    let mut names = s.label_names.clone();
+    names.push("model".into());
+    names
+}
+
 /// Build an OTLP JSON request. `now_ms` is the observation time; counters
 /// start at the earliest interval in the snapshot.
 pub fn request(s: &Snapshot, now_ms: u64, service_name: &str) -> Value {
     let start = &ns(s.first_start_ms);
     let now = &ns(now_ms);
-    let mut metrics: Vec<Value> = METRICS
-        .iter()
+    let mut metrics = sums(METRICS, &s.label_names, &s.points, s, start, now);
+    if !s.tokens.is_empty() {
+        let names = token_label_names(s);
+        metrics.extend(sums(TOKEN_METRICS, &names, &s.tokens, s, start, now));
+    }
+    metrics.push(json!({
+        "name": "mvmeter.ledger.last_interval_end",
+        "unit": "s",
+        "description": "End time of the newest interval in the ledger.",
+        "gauge": { "dataPoints": [{
+            "timeUnixNano": now,
+            "asDouble": s.last_end_ms as f64 / 1000.0,
+        }]},
+    }));
+    json!({
+        "resourceMetrics": [{
+            "resource": { "attributes": [attr("service.name", service_name)] },
+            "scopeMetrics": [{
+                "scope": { "name": "mvmeter", "version": env!("CARGO_PKG_VERSION") },
+                "metrics": metrics,
+            }],
+        }],
+    })
+}
+
+/// One cumulative sum per metric definition.
+fn sums<P>(
+    defs: &[MetricDef<P>],
+    names: &[String],
+    points: &std::collections::BTreeMap<Vec<String>, P>,
+    s: &Snapshot,
+    start: &str,
+    now: &str,
+) -> Vec<Value> {
+    defs.iter()
         .map(|m| {
-            let points: Vec<Value> = s
-                .points
+            let points: Vec<Value> = points
                 .iter()
                 .flat_map(|(key, p)| {
                     (m.values)(p).into_iter().map(move |(extra, v)| {
-                        let mut attrs: Vec<Value> = s
-                            .label_names
-                            .iter()
-                            .zip(key)
-                            .map(|(k, v)| attr(k, v))
-                            .collect();
+                        let mut attrs: Vec<Value> =
+                            names.iter().zip(key).map(|(k, v)| attr(k, v)).collect();
                         if m.is_cost {
                             attrs.push(attr("currency", &s.currency));
                         }
@@ -176,25 +257,7 @@ pub fn request(s: &Snapshot, now_ms: u64, service_name: &str) -> Value {
                 },
             })
         })
-        .collect();
-    metrics.push(json!({
-        "name": "mvmeter.ledger.last_interval_end",
-        "unit": "s",
-        "description": "End time of the newest interval in the ledger.",
-        "gauge": { "dataPoints": [{
-            "timeUnixNano": now,
-            "asDouble": s.last_end_ms as f64 / 1000.0,
-        }]},
-    }));
-    json!({
-        "resourceMetrics": [{
-            "resource": { "attributes": [attr("service.name", service_name)] },
-            "scopeMetrics": [{
-                "scope": { "name": "mvmeter", "version": env!("CARGO_PKG_VERSION") },
-                "metrics": metrics,
-            }],
-        }],
-    })
+        .collect()
 }
 
 fn attr(k: &str, v: &str) -> Value {

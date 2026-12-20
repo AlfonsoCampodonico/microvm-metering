@@ -3,7 +3,9 @@ use std::{
     str::FromStr,
 };
 
-use mvmeter_core::{CostRecord, PriceModel, SandboxState, UsageInterval};
+use mvmeter_core::{CostRecord, PriceModel, SandboxState, TokenCost, TokenUsage, UsageInterval};
+
+use crate::genai::SessionIndex;
 
 /// A field that becomes a metric label.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,6 +53,19 @@ impl Dimension {
             Dimension::Runtime => Some(i.runtime.clone()),
             Dimension::State => Some(state_name(i.state).into()),
             Dimension::Label(k) => id.labels.get(k).cloned(),
+        }
+        .unwrap_or_default()
+    }
+
+    /// The label value for a model call. Only tenant, session and task
+    /// apply; the rest are empty.
+    fn token_value(&self, u: &TokenUsage) -> String {
+        let id = &u.identity;
+        match self {
+            Dimension::Tenant => id.tenant.clone(),
+            Dimension::Session => id.session.clone(),
+            Dimension::Task => id.task.clone(),
+            _ => None,
         }
         .unwrap_or_default()
     }
@@ -151,6 +166,35 @@ impl Point {
     }
 }
 
+/// Model token totals for one label set plus model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TokenPoint {
+    pub calls: u64,
+    /// Input tokens not read from or written to the cache.
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_input: f64,
+    pub cost_cache_read: f64,
+    pub cost_cache_write: f64,
+    pub cost_output: f64,
+}
+
+impl TokenPoint {
+    fn add(&mut self, u: &TokenUsage, c: &TokenCost) {
+        self.calls += 1;
+        self.input_tokens += u.uncached_input_tokens();
+        self.cache_read_tokens += u.cache_read_tokens;
+        self.cache_write_tokens += u.cache_write_tokens;
+        self.output_tokens += u.output_tokens;
+        self.cost_input += c.input;
+        self.cost_cache_read += c.cache_read;
+        self.cost_cache_write += c.cache_write;
+        self.cost_output += c.output;
+    }
+}
+
 /// Everything an exporter needs: grouped totals plus ledger time bounds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
@@ -162,6 +206,21 @@ pub struct Snapshot {
     pub first_start_ms: u64,
     /// Latest interval end, epoch ms (ledger freshness).
     pub last_end_ms: u64,
+    /// Model token totals, keyed by the `label_names` values plus the
+    /// model. Only tenant, session and task labels have values here.
+    pub tokens: BTreeMap<Vec<String>, TokenPoint>,
+}
+
+impl Snapshot {
+    /// Add priced model calls. `costs[n]` must be the price of `usage[n]`.
+    pub fn add_tokens(&mut self, usage: &[TokenUsage], costs: &[TokenCost], dims: &[Dimension]) {
+        assert_eq!(usage.len(), costs.len(), "one cost per call");
+        for (u, c) in usage.iter().zip(costs) {
+            let mut key: Vec<String> = dims.iter().map(|d| d.token_value(u)).collect();
+            key.push(u.model.clone().unwrap_or_default());
+            self.tokens.entry(key).or_default().add(u, c);
+        }
+    }
 }
 
 /// Group priced intervals by `dims`. `costs[n]` must be the price of
@@ -201,6 +260,7 @@ pub struct Accumulator<'a> {
     dims: Vec<Dimension>,
     snap: Snapshot,
     first: HashMap<String, FirstInterval>,
+    sessions: SessionIndex,
 }
 
 /// The interval carrying a sandbox's `minimum_secs` surcharge.
@@ -218,22 +278,35 @@ impl<'a> Accumulator<'a> {
             dims: dims.to_vec(),
             snap: Snapshot::default(),
             first: HashMap::new(),
+            sessions: SessionIndex::default(),
         };
         a.reset();
         a
     }
 
-    /// Forget everything (the ledger was replaced).
+    /// Forget the ledger's intervals (the ledger was replaced). Token
+    /// totals come from span files, not the ledger, so they stay.
     pub fn reset(&mut self) {
         self.snap = Snapshot {
             currency: self.model.currency.clone(),
             label_names: self.dims.iter().map(Dimension::name).collect(),
+            tokens: std::mem::take(&mut self.snap.tokens),
             ..Default::default()
         };
         self.first.clear();
     }
 
+    /// Price model calls and add them. A call with no tenant or task takes
+    /// them from the intervals seen so far for its session.
+    pub fn add_tokens(&mut self, usage: &[TokenUsage]) {
+        let mut usage = usage.to_vec();
+        crate::genai::join_identity(&mut usage, &self.sessions);
+        let costs: Vec<TokenCost> = usage.iter().map(|u| self.model.price_tokens(u)).collect();
+        self.snap.add_tokens(&usage, &costs, &self.dims);
+    }
+
     pub fn add(&mut self, intervals: &[UsageInterval]) {
+        self.sessions.add(intervals);
         for i in intervals {
             self.add_one(i);
         }
@@ -417,5 +490,34 @@ pub(crate) mod tests {
         assert!(paused.cost_compute.abs() < 1e-9);
         let running = &got.points[&vec!["acme".to_string(), "running".to_string()]];
         assert!((running.cost_compute - 120.0).abs() < 1e-9, "{running:?}");
+    }
+
+    #[test]
+    fn accumulator_tokens_take_tenant_from_the_session_and_survive_reset() {
+        let model = PriceModel::from_json(
+            r#"{"default":{"node_type":"x","vcpu_second":1,"gib_second":0,"gb_month_stored":0,"gb_egress":0},
+                "tokens":[{"model":"*","input_per_mtok":1,"output_per_mtok":1}]}"#,
+        )
+        .unwrap();
+        let (mut is, _) = sample();
+        is[0].identity.session = Some("s1".into());
+        let mut acc = Accumulator::new(&model, &[Dimension::Tenant]);
+        acc.add(&is);
+        let u = TokenUsage {
+            id: "t/1".into(),
+            identity: Identity {
+                session: Some("s1".into()),
+                ..Default::default()
+            },
+            model: Some("m".into()),
+            input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        acc.add_tokens(&[u]);
+        let key = vec!["acme".to_string(), "m".to_string()];
+        assert_eq!(acc.snapshot().tokens[&key].cost_input, 1.0);
+        acc.reset();
+        assert!(acc.snapshot().points.is_empty());
+        assert_eq!(acc.snapshot().tokens[&key].calls, 1);
     }
 }

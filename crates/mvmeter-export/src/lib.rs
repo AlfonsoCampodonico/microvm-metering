@@ -17,4 +17,4 @@ pub mod genai;
 pub mod otlp;
 pub mod prometheus;
 
-pub use aggregate::{aggregate, Accumulator, Dimension, Point, Snapshot};
+pub use aggregate::{aggregate, Accumulator, Dimension, Point, Snapshot, TokenPoint};
