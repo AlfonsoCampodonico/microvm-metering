@@ -1,0 +1,17 @@
+[package]
+name = "mvmeter-fleet"
+description = "Fleet aggregator for microvm-metering: pull node ledgers, allocate shared cost, reconcile against the cloud bill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mvmeter-core.workspace = true
+mvmeter-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

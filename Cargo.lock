@@ -559,6 +559,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mvmeter-fleet"
+version = "0.0.1"
+dependencies = [
+ "mvmeter-core",
+ "mvmeter-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mvmeter-store"
 version = "0.0.1"
 dependencies = [

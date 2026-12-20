@@ -234,7 +234,9 @@ impl SqliteLedger {
     }
 }
 
-fn insert(conn: &Connection, i: &UsageInterval) -> Result<bool> {
+/// Insert one interval through `conn` (a connection or an open
+/// transaction). Returns false if its `interval_id` is already stored.
+pub fn insert(conn: &Connection, i: &UsageInterval) -> Result<bool> {
     let body = serde_json::to_string(i)?;
     let state = serde_json::to_value(i.state)?;
     let mut stmt = conn.prepare_cached(

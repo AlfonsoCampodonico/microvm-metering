@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mvmeter-core", "crates/mvmeter-agent", "crates/mvmeter-export", "crates/mvmeter-store", "crates/mvmeter"]
+members = ["crates/mvmeter-core", "crates/mvmeter-agent", "crates/mvmeter-export", "crates/mvmeter-store", "crates/mvmeter-fleet", "crates/mvmeter"]
 
 [workspace.package]
 version = "0.0.1"
@@ -13,6 +13,7 @@ rust-version = "1.85"
 mvmeter-core = { path = "crates/mvmeter-core" }
 mvmeter-export = { path = "crates/mvmeter-export" }
 mvmeter-store = { path = "crates/mvmeter-store" }
+mvmeter-fleet = { path = "crates/mvmeter-fleet" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 inotify = "0.11"
