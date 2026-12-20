@@ -1,0 +1,4 @@
+target
+.git
+deploy/helm
+deploy/e2e
