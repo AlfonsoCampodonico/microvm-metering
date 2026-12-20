@@ -9,7 +9,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 agent:
-  # Runtimes to watch: firecracker, cloud-hypervisor.
+  # Runtimes to watch: firecracker, cloud-hypervisor, kata.
   runtimes: [firecracker]
   # Host paths. Each cgroup root is created on the node if missing (an empty
   # cgroup), so the agent can start before the first VM.
@@ -18,6 +18,21 @@ agent:
   cloudHypervisor:
     cgroupRoot: /sys/fs/cgroup/cloud-hypervisor
     eventsDir: /run/mvmeter/cloud-hypervisor
+  # Kata pods (see docs/kata.md). Needs the RBAC below and the host's pod
+  # cgroup root, which must exist: kubepods.slice with the systemd cgroup
+  # driver, kubepods with cgroupfs.
+  kata:
+    cgroupRoot: /sys/fs/cgroup/kubepods.slice
+    runtimeClasses: "kata*"
+    # RuntimeClass handlers to match; empty turns the RuntimeClass lookup off.
+    handlers: "kata*"
+    # Identity keys, looked up in pod annotations, then labels.
+    tenantKeys: mvmeter.io/tenant
+    sessionKeys: mvmeter.io/session
+    taskKeys: mvmeter.io/task
+    # Extra pod labels copied onto intervals, comma-separated.
+    podLabels: ""
+    tenantFromNamespace: false
   # Host directory shared with the orchestrator: event socket, identity
   # sidecars and Cloud Hypervisor event files live under it.
   runDir: /run/mvmeter
@@ -25,8 +40,10 @@ agent:
   eventSocket: /run/mvmeter/events.sock
   # Identity sidecars (<sandbox_id>.json). Empty turns them off.
   identityDir: /run/mvmeter/identity
-  # Host directory holding the interval ledger. SQLite in WAL mode keeps
-  # -wal and -shm files beside it, so both containers mount it writable.
+  # Host directory holding the interval ledger and the agent's checkpoint
+  # (<ledger>.open.json, used to meter the time the pod was down). SQLite in
+  # WAL mode keeps -wal and -shm files beside it, so both containers mount it
+  # writable. Keep it on the node's persistent disk.
   dataDir: /var/lib/mvmeter
   ledgerFile: intervals.db
   # Mount the host's /var/run/netns so taps in per-VM namespaces (jailer
@@ -69,6 +86,20 @@ exporter:
 # Host network shows the host's /sys/class/net (taps in the host namespace)
 # and puts /metrics on <node IP>:<exporter.port>.
 hostNetwork: true
+
+rbac:
+  # ClusterRole for the kata runtime: list/watch pods, get runtimeclasses.
+  # Only created when agent.runtimes includes kata.
+  create: true
+
+grafana:
+  dashboard:
+    # ConfigMap with dashboards/mvmeter-cost.json for the Grafana sidecar.
+    enabled: false
+    namespace: ""
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
 
 service:
   # Headless: one endpoint per node, scraped individually.

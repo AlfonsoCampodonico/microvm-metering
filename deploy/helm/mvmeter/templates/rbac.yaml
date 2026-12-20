@@ -1,0 +1,31 @@
+{{- if and .Values.rbac.create (has "kata" .Values.agent.runtimes) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mvmeter.fullname" . }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+rules:
+  # The agent lists and watches the pods on its own node (field selector).
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [node.k8s.io]
+    resources: [runtimeclasses]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "mvmeter.fullname" . }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "mvmeter.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "mvmeter.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -1,7 +1,13 @@
 {{- $fc := has "firecracker" .Values.agent.runtimes }}
 {{- $ch := has "cloud-hypervisor" .Values.agent.runtimes }}
-{{- if not (or $fc $ch) }}
-{{- fail "agent.runtimes needs firecracker and/or cloud-hypervisor" }}
+{{- $kata := has "kata" .Values.agent.runtimes }}
+{{- range .Values.agent.runtimes }}
+{{- if not (has . (list "firecracker" "cloud-hypervisor" "kata")) }}
+{{- fail (printf "agent.runtimes: unknown runtime %q (firecracker, cloud-hypervisor, kata)" .) }}
+{{- end }}
+{{- end }}
+{{- if not .Values.agent.runtimes }}
+{{- fail "agent.runtimes needs at least one runtime" }}
 {{- end }}
 {{- $run := trimSuffix "/" .Values.agent.runDir }}
 {{- range $name, $p := dict "agent.eventSocket" .Values.agent.eventSocket "agent.identityDir" .Values.agent.identityDir "agent.cloudHypervisor.eventsDir" (ternary .Values.agent.cloudHypervisor.eventsDir "" $ch) }}
@@ -44,7 +50,8 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "mvmeter.fullname" . }}
-      automountServiceAccountToken: false
+      # The kata runtime reads pods from the API server.
+      automountServiceAccountToken: {{ $kata }}
       # VMM pids listed in cgroup.procs are host pids; tap discovery reads
       # their /proc entries.
       hostPID: true
@@ -74,6 +81,9 @@ spec:
             - --ch-cgroup-root={{ include "mvmeter.cgroupMount" .Values.agent.cloudHypervisor.cgroupRoot }}
             - --ch-events-dir={{ .Values.agent.cloudHypervisor.eventsDir }}
             {{- end }}
+            {{- if $kata }}
+            - --kube-cgroup-root={{ include "mvmeter.cgroupMount" .Values.agent.kata.cgroupRoot }}
+            {{- end }}
             - --event-socket={{ .Values.agent.eventSocket | default "none" }}
             {{- with .Values.agent.identityDir }}
             - --identity-dir={{ . }}
@@ -88,6 +98,28 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- if $kata }}
+            {{- with .Values.agent.kata }}
+            - name: MVMETER_KATA_RUNTIME_CLASSES
+              value: {{ .runtimeClasses | quote }}
+            - name: MVMETER_KATA_HANDLERS
+              value: {{ .handlers | quote }}
+            - name: MVMETER_TENANT_KEYS
+              value: {{ .tenantKeys | quote }}
+            - name: MVMETER_SESSION_KEYS
+              value: {{ .sessionKeys | quote }}
+            - name: MVMETER_TASK_KEYS
+              value: {{ .taskKeys | quote }}
+            {{- with .podLabels }}
+            - name: MVMETER_POD_LABELS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .tenantFromNamespace }}
+            - name: MVMETER_TENANT_FROM_NAMESPACE
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.agent.securityContext | nindent 12 }}
           resources:
@@ -100,6 +132,10 @@ spec:
             {{- if $ch }}
             - name: cgroup-cloud-hypervisor
               mountPath: {{ include "mvmeter.cgroupMount" .Values.agent.cloudHypervisor.cgroupRoot }}
+            {{- end }}
+            {{- if $kata }}
+            - name: cgroup-kubepods
+              mountPath: {{ include "mvmeter.cgroupMount" .Values.agent.kata.cgroupRoot }}
             {{- end }}
             - name: run
               mountPath: {{ $run }}
@@ -160,6 +196,13 @@ spec:
           hostPath:
             path: {{ .Values.agent.cloudHypervisor.cgroupRoot }}
             type: DirectoryOrCreate
+        {{- end }}
+        {{- if $kata }}
+        - name: cgroup-kubepods
+          hostPath:
+            path: {{ .Values.agent.kata.cgroupRoot }}
+            # kubelet's; never create it.
+            type: Directory
         {{- end }}
         - name: run
           hostPath:

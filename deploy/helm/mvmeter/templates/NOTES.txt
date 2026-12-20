@@ -9,6 +9,9 @@ Orchestrators on the node use these host paths:
   Cloud Hypervisor cgroup root: {{ .Values.agent.cloudHypervisor.cgroupRoot }}
   Cloud Hypervisor --event-monitor dir: {{ .Values.agent.cloudHypervisor.eventsDir }}
 {{- end }}
+{{- if has "kata" .Values.agent.runtimes }}
+  Kata pods: RuntimeClass {{ .Values.agent.kata.runtimeClasses }} (handler {{ .Values.agent.kata.handlers }}), pod cgroups under {{ .Values.agent.kata.cgroupRoot }}
+{{- end }}
 {{- with .Values.agent.identityDir }}
   Identity sidecars: {{ . }}/<sandbox_id>.json
 {{- end }}
