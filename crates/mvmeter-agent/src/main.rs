@@ -18,7 +18,7 @@ use mvmeter_agent::{
     cloud_hypervisor, firecracker, kata, kube,
     ledger::Ledger,
     notify::{self, Notification},
-    pod, shutdown, Collector,
+    pod, shutdown, Collector, IdleSampler,
 };
 
 /// Meter microVMs on this host and append usage intervals to a ledger.
@@ -91,8 +91,42 @@ struct RunArgs {
     #[arg(long, env = "NODE_NAME")]
     node: Option<String>,
 
+    /// Idle sampler tick: read each running sandbox's CPU this often and
+    /// record its idle stretches on the interval, so `mvmeter idle
+    /// --what-if` gives one figure instead of a range. `off` turns it off.
+    #[arg(long, env = "MVMETER_IDLE_SAMPLE", default_value = "1s", value_parser = parse_tick)]
+    idle_sample: Duration,
+
+    /// A tick counts as idle when the sandbox used less than this
+    /// percentage of its vCPUs.
+    #[arg(long, env = "MVMETER_IDLE_BELOW", default_value_t = 5.0)]
+    idle_below: f64,
+
     #[command(flatten)]
     kube: KubeArgs,
+}
+
+/// `500ms`, `1s`, `2m`; `off` or `0` is zero (sampler off).
+fn parse_tick(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    if s == "off" || s == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let split = s.trim_end_matches(char::is_alphabetic).len();
+    let (num, unit) = s.split_at(split);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("bad duration {s:?}; e.g. 1s, 500ms, off"))?;
+    let ms = match unit {
+        "ms" => n,
+        "s" | "" => n * 1000,
+        "m" => n * 60_000,
+        _ => return Err(format!("bad duration unit in {s:?}; use ms, s or m")),
+    };
+    if ms > 0 && ms < 100 {
+        return Err("--idle-sample under 100ms is too fine to be useful".into());
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 /// Options for `--runtimes kata`.
@@ -233,6 +267,15 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     if args.runtimes.is_empty() {
         bail!("--runtimes needs at least one runtime");
     }
+    if !(0.0..=100.0).contains(&args.idle_below) {
+        bail!("--idle-below is a percentage, 0 to 100");
+    }
+    let idle_every = args.idle_sample;
+    let idle_sampler = (!idle_every.is_zero()).then(|| IdleSampler {
+        every_ms: idle_every.as_millis() as u64,
+        below_permille: (args.idle_below * 10.0).round() as u32,
+        min_ms: idle_every.as_millis() as u64,
+    });
     // Before any thread exists, so every thread inherits the mask and only
     // the waiter sees SIGTERM and SIGINT.
     let signals = shutdown::block().context("blocking SIGTERM and SIGINT")?;
@@ -342,6 +385,9 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             if let Some(dir) = &args.identity_dir {
                 c = c.with_identity_dir(dir);
             }
+            if let Some(s) = idle_sampler {
+                c = c.with_idle_sampler(s);
+            }
             let (mine, rest) = std::mem::take(&mut resumed.open)
                 .into_iter()
                 .partition(|o| o.runtime == *rt);
@@ -357,6 +403,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let started = Instant::now();
     let mut settled = collectors.values().all(|c| c.carried_count() == 0);
     let mut last_search = Instant::now();
+    let mut last_idle = Instant::now();
     loop {
         // While some sandbox's taps are still unknown, wake at least once a
         // second to look for them; while carried sandboxes are unsettled,
@@ -368,6 +415,10 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         if !settled {
             let due = SETTLE_AFTER.saturating_sub(started.elapsed());
+            wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
+        }
+        if collectors.values().any(|c| c.sampling_idle()) {
+            let due = idle_every.saturating_sub(last_idle.elapsed());
             wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
         }
         let feed = if let Some(wait) = wait {
@@ -417,6 +468,13 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                 c.discover_taps(now);
             }
             last_search = Instant::now();
+        }
+        if !idle_every.is_zero() && last_idle.elapsed() >= idle_every {
+            let now = mvmeter_agent::now_ms();
+            for c in collectors.values_mut() {
+                c.sample_idle(now);
+            }
+            last_idle = Instant::now();
         }
     }
     // Close what is open at one instant and leave the next run what it

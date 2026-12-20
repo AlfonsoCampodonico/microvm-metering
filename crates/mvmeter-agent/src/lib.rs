@@ -23,7 +23,7 @@ pub mod pod;
 pub mod shutdown;
 
 pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta};
-pub use collector::Collector;
+pub use collector::{Collector, IdleSampler};
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {

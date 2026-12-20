@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mvmeter_core::{Identity, Resources, SandboxState, UsageInterval};
+use mvmeter_core::{idle::IdleTracker, Identity, Resources, SandboxState, UsageInterval};
 
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind, SandboxMeta},
@@ -89,6 +89,19 @@ struct Open {
     taps: Vec<String>,
     netns: Option<PathBuf>,
     flags: Vec<String>,
+    /// Idle sampler state, for running intervals with known vCPUs.
+    idle: Option<IdleTracker>,
+}
+
+/// Idle sampler settings (see [`Collector::with_idle_sampler`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleSampler {
+    /// Tick, milliseconds.
+    pub every_ms: u64,
+    /// A tick is idle under this many thousandths of the vCPUs.
+    pub below_permille: u32,
+    /// Interior stretches shorter than this are not recorded.
+    pub min_ms: u64,
 }
 
 pub struct Collector {
@@ -110,6 +123,7 @@ pub struct Collector {
     /// [`crate::checkpoint`]), waiting for their `partial_start`.
     carried: HashMap<String, Carried>,
     seq: u64,
+    idle: Option<IdleSampler>,
 }
 
 /// How long after start to keep looking for taps the VMM opens late.
@@ -128,6 +142,33 @@ impl Collector {
             metas: HashMap::new(),
             carried: HashMap::new(),
             seq: 0,
+            idle: None,
+        }
+    }
+
+    /// Sample each running sandbox's CPU every tick and record its idle
+    /// stretches on the interval. Call [`Collector::sample_idle`] about
+    /// every `every_ms`.
+    pub fn with_idle_sampler(mut self, s: IdleSampler) -> Self {
+        self.idle = (s.every_ms > 0).then_some(s);
+        self
+    }
+
+    /// Whether any open interval is being idle-sampled.
+    pub fn sampling_idle(&self) -> bool {
+        self.open.values().any(|o| o.idle.is_some())
+    }
+
+    /// One idle-sampler tick: read `cpu.stat` of every sampled sandbox.
+    /// A cgroup that cannot be read is skipped; its next reading covers
+    /// the gap.
+    pub fn sample_idle(&mut self, now_ms: u64) {
+        for o in self.open.values_mut() {
+            if let Some(t) = o.idle.as_mut() {
+                if let Ok(cpu) = cgroup::cpu_stat(&o.cgroup) {
+                    t.sample(now_ms, cpu.usage_usec);
+                }
+            }
         }
     }
 
@@ -478,6 +519,17 @@ impl Collector {
             flags.push("missed_start".into());
         }
         let fresh_cgroup = ev.kind == LifecycleKind::Start && !ev.partial_start;
+        let idle = match (self.idle, state) {
+            (Some(s), SandboxState::Running) => IdleTracker::new(
+                vcpus,
+                s.below_permille,
+                s.every_ms,
+                ev.at_ms,
+                sample.cpu.usage_usec,
+            )
+            .map(|t| t.with_min_ms(s.min_ms)),
+            _ => None,
+        };
         self.open.insert(
             ev.sandbox_id.clone(),
             Open {
@@ -506,6 +558,7 @@ impl Collector {
                 taps,
                 netns,
                 flags,
+                idle,
             },
         );
     }
@@ -546,6 +599,12 @@ impl Collector {
         if lifetime_peak && !open.fresh_cgroup {
             open.flags.push("mem_peak_lifetime".into());
         }
+        // A lost final reading would misplace the last stretch: drop it.
+        let idle = open
+            .idle
+            .take()
+            .filter(|_| fresh)
+            .map(|t| t.finish(ev.at_ms.max(open.start_ms), end.cpu.usage_usec));
         let carry = fresh.then(|| Carried {
             runtime: self.runtime.to_string(),
             sandbox_id: ev.sandbox_id.clone(),
@@ -580,6 +639,7 @@ impl Collector {
                 mem_swap_peak_bytes: swap_peak,
                 overhead_cpu_millis: open.overhead_cpu_millis,
                 overhead_mem_bytes: open.overhead_mem_bytes,
+                idle,
                 ..deltas(&open.base, &end)
             },
             flags: open.flags,
