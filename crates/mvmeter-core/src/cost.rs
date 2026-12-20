@@ -33,11 +33,14 @@ pub struct CostRecord {
     /// overhead), priced like `compute` and `memory` but kept apart.
     #[serde(default)]
     pub overhead: f64,
+    /// Snapshot storage held during the interval, per GB-month.
+    #[serde(default)]
+    pub snapshot: f64,
 }
 
 impl CostRecord {
     pub fn total(&self) -> f64 {
-        self.compute + self.memory + self.egress + self.storage + self.overhead
+        self.compute + self.memory + self.egress + self.storage + self.overhead + self.snapshot
     }
 
     /// Price one interval. Overhead allocation happens at the aggregator,
@@ -79,6 +82,7 @@ impl CostRecord {
             storage: rates.storage_cost(r.disk_bytes, secs),
             idle_compute: compute * (1.0 - interval.active_ratio()),
             overhead: overhead_cpu + overhead_mem,
+            snapshot: rates.snapshot_cost(r.snapshot_bytes, secs),
         }
     }
 }
@@ -92,6 +96,7 @@ impl CostRecord {
         self.storage *= m;
         self.idle_compute *= m;
         self.overhead *= m;
+        self.snapshot *= m;
     }
 }
 
@@ -141,6 +146,7 @@ mod tests {
             gib_second: 0.0,
             gb_month_stored: 0.0,
             gb_egress: 0.0,
+            snapshot_gb_month: None,
         }
     }
 
@@ -206,5 +212,26 @@ mod tests {
         i.state = SandboxState::Paused;
         let c = CostRecord::price(&i, &r);
         assert!((c.overhead - 5.0).abs() < 1e-9); // memory only
+    }
+
+    #[test]
+    fn snapshot_storage_is_its_own_component_in_any_state() {
+        let mut r = rates();
+        r.gb_month_stored = 0.10;
+        let mut i = interval(SandboxState::Snapshotted);
+        i.resources.snapshot_bytes = 2_000_000_000; // 2 GB
+        i.end_ms = 15 * 86_400 * 1000; // half a month
+        let c = CostRecord::price(&i, &r);
+        assert!((c.snapshot - 0.10).abs() < 1e-9);
+        assert_eq!(c.storage, 0.0);
+        assert!((c.total() - 0.10).abs() < 1e-9);
+
+        // A snapshot kept while the sandbox runs on is still paid for.
+        i.state = SandboxState::Running;
+        assert!((CostRecord::price(&i, &r).snapshot - 0.10).abs() < 1e-9);
+
+        // Its own rate, when snapshots live on another tier.
+        r.snapshot_gb_month = Some(0.02);
+        assert!((CostRecord::price(&i, &r).snapshot - 0.02).abs() < 1e-9);
     }
 }

@@ -46,7 +46,8 @@
         "net_tx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest sent." },
         "net_rx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest received." },
         "overhead_cpu_millis": { "type": "integer", "minimum": 0, "description": "CPU reserved by the runtime on top of the workload (Kubernetes pod overhead), in millicores. Omitted when zero." },
-        "overhead_mem_bytes": { "type": "integer", "minimum": 0, "description": "Memory reserved by the runtime on top of the workload (pod overhead). Omitted when zero." }
+        "overhead_mem_bytes": { "type": "integer", "minimum": 0, "description": "Memory reserved by the runtime on top of the workload (pod overhead). Omitted when zero." },
+        "snapshot_bytes": { "type": "integer", "minimum": 0, "description": "Snapshot storage held for the sandbox during the interval, in bytes allocated on disk. Held from snapshot until restore, discard or deletion, in any state and after the VMM exits. Omitted when zero." }
       }
     },
     "flags": {

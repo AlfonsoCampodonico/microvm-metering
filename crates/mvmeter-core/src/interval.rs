@@ -80,6 +80,14 @@ pub struct Resources {
     /// Not part of `mem_alloc_bytes`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub overhead_mem_bytes: u64,
+
+    /// Snapshot storage held for this sandbox during the interval (memory
+    /// file, VM state, disk diffs), in bytes actually allocated on disk.
+    /// Held from the `snapshot` event until the snapshot is restored,
+    /// discarded or deleted, whatever state the sandbox is in, and after its
+    /// VMM has exited. Priced per GB-month as the `snapshot` cost component.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub snapshot_bytes: u64,
 }
 
 fn is_zero(n: &u64) -> bool {

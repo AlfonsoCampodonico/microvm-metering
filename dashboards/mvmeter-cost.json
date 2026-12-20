@@ -626,7 +626,7 @@
       "type": "timeseries",
       "id": 10,
       "title": "Spend per hour by component",
-      "description": "Compute, memory, storage, egress and allocated overhead, in $currency per hour.",
+      "description": "Compute, memory, storage, snapshot storage, egress and allocated overhead, in $currency per hour.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

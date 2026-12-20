@@ -84,6 +84,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_storage_is_a_cost_component_and_a_usage_counter() {
+        let (mut is, _) = sample();
+        is[0].resources.snapshot_bytes = 2_000_000_000;
+        let mut card = mvmeter_core::RateCard::default();
+        card.snapshot_gb_month = Some(30.0 * 86_400.0); // $1 per GB-second
+        let m = mvmeter_core::PriceModel::from(card);
+        let cs = m.price_all(&is);
+        let s = aggregate(&is, &cs, &[Dimension::Sandbox], "USD");
+        let text = render(&s);
+        let secs = is[0].duration_secs();
+        let want = format!(
+            r#"mvmeter_cost_total{{sandbox="{}",currency="USD",component="snapshot"}} {}"#,
+            is[0].sandbox_id,
+            fmt_value(2.0 * secs)
+        );
+        assert!(text.contains(&want), "{text}");
+        assert!(text.contains(&format!(
+            r#"mvmeter_snapshot_gb_seconds_total{{sandbox="{}"}} {}"#,
+            is[0].sandbox_id,
+            fmt_value(2.0 * secs)
+        )));
+    }
+
+    #[test]
     fn escapes_label_values() {
         assert_eq!(escape("a\"b\\c\nd"), r#"a\"b\\c\nd"#);
     }

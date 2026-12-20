@@ -113,7 +113,10 @@ pub struct Point {
     pub cost_storage: f64,
     pub cost_egress: f64,
     pub cost_overhead: f64,
+    pub cost_snapshot: f64,
     pub cost_idle_compute: f64,
+    /// Snapshot storage held, in GB-seconds (1 GB = 10^9 bytes).
+    pub snapshot_gb_secs: f64,
 }
 
 impl Point {
@@ -132,6 +135,7 @@ impl Point {
         }
         self.net_tx_bytes += r.net_tx_bytes;
         self.net_rx_bytes += r.net_rx_bytes;
+        self.snapshot_gb_secs += r.snapshot_bytes as f64 / 1e9 * secs;
         self.add_cost(c, 1.0);
     }
 
@@ -142,6 +146,7 @@ impl Point {
         self.cost_storage += sign * c.storage;
         self.cost_egress += sign * c.egress;
         self.cost_overhead += sign * c.overhead;
+        self.cost_snapshot += sign * c.snapshot;
         self.cost_idle_compute += sign * c.idle_compute;
     }
 }
@@ -264,6 +269,8 @@ impl<'a> Accumulator<'a> {
         surcharge.memory -= base.memory;
         surcharge.storage -= base.storage;
         surcharge.egress -= base.egress;
+        surcharge.overhead -= base.overhead;
+        surcharge.snapshot -= base.snapshot;
         surcharge.idle_compute -= base.idle_compute;
         if let Some(old) = self.first.get(&i.sandbox_id) {
             if let Some(p) = s.points.get_mut(&old.key) {
@@ -327,6 +334,7 @@ pub(crate) mod tests {
             gib_second: 0.0,
             gb_month_stored: 0.0,
             gb_egress: 0.0,
+            snapshot_gb_month: None,
         });
         let cs = model.price_all(&is);
         (is, cs)
@@ -372,6 +380,7 @@ pub(crate) mod tests {
             gib_second: 0.0,
             gb_month_stored: 0.0,
             gb_egress: 0.0,
+            snapshot_gb_month: None,
         });
         model.billing.minimum_secs = 60;
         let dims = [Dimension::Tenant, Dimension::State];

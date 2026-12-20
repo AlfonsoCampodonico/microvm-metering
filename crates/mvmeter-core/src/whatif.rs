@@ -213,6 +213,7 @@ mod tests {
             gib_second: 0.5,
             gb_month_stored: 0.0,
             gb_egress: 0.0,
+            snapshot_gb_month: None,
         };
         ivs.iter().map(|i| CostRecord::price(i, &r)).collect()
     }

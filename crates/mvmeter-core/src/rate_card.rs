@@ -11,6 +11,11 @@ pub struct RateCard {
     pub gib_second: f64,
     pub gb_month_stored: f64,
     pub gb_egress: f64,
+    /// Price of snapshot storage per GB-month, when snapshots live on a
+    /// different tier than sandbox disks (e.g. object storage). Defaults to
+    /// `gb_month_stored`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_gb_month: Option<f64>,
 }
 
 impl RateCard {
@@ -30,6 +35,12 @@ impl RateCard {
         bytes as f64 / 1e9 * secs / SECS_PER_MONTH * self.gb_month_stored
     }
 
+    /// Cost of holding `bytes` of snapshots for `secs` seconds.
+    pub fn snapshot_cost(&self, bytes: u64, secs: f64) -> f64 {
+        let rate = self.snapshot_gb_month.unwrap_or(self.gb_month_stored);
+        bytes as f64 / 1e9 * secs / SECS_PER_MONTH * rate
+    }
+
     /// Egress cost for `bytes` sent.
     pub fn egress_cost(&self, bytes: u64) -> f64 {
         bytes as f64 / 1e9 * self.gb_egress
@@ -46,6 +57,7 @@ impl Default for RateCard {
             gib_second: 0.000_001_3,
             gb_month_stored: 0.08,
             gb_egress: 0.09,
+            snapshot_gb_month: None,
         }
     }
 }

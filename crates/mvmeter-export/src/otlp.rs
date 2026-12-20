@@ -37,6 +37,7 @@ pub(crate) const METRICS: &[MetricDef] = &[
                 (Some(("component", "storage")), p.cost_storage),
                 (Some(("component", "egress")), p.cost_egress),
                 (Some(("component", "overhead")), p.cost_overhead),
+                (Some(("component", "snapshot")), p.cost_snapshot),
             ]
         },
     },
@@ -84,6 +85,15 @@ pub(crate) const METRICS: &[MetricDef] = &[
         is_cost: false,
         is_int: false,
         values: |p| vec![(None, p.mem_alloc_gib_secs)],
+    },
+    MetricDef {
+        prom_name: "snapshot_gb_seconds_total",
+        otel_name: "mvmeter.snapshot.stored",
+        unit: "GBy.s",
+        help: "GB-seconds of snapshot storage held (1 GB = 10^9 bytes).",
+        is_cost: false,
+        is_int: false,
+        values: |p| vec![(None, p.snapshot_gb_secs)],
     },
     MetricDef {
         prom_name: "network_transmit_bytes_total",
