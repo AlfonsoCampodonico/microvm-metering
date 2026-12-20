@@ -1,5 +1,7 @@
 //! `mvmeter`: price and summarize a ledger of usage intervals.
 
+mod http;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -9,7 +11,8 @@ use std::{
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
-use mvmeter_core::{PriceModel, Rollup, UsageInterval};
+use mvmeter_core::{CostRecord, PriceModel, Rollup, UsageInterval};
+use mvmeter_export::{aggregate, otlp, prometheus, Dimension};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -49,6 +52,51 @@ enum Cmd {
     },
     /// One priced line per interval.
     Intervals,
+    /// Print metrics once (Prometheus text or OTLP JSON), or push OTLP to a
+    /// collector with --endpoint.
+    Export {
+        #[arg(long, value_enum, default_value_t = Format::Prometheus)]
+        format: Format,
+        #[command(flatten)]
+        dims: Dims,
+        /// OTLP/HTTP endpoint to POST to, e.g.
+        /// http://otel-collector:4318/v1/metrics. Implies --format otlp-json.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// service.name resource attribute for OTLP.
+        #[arg(long, default_value = "mvmeter")]
+        service_name: String,
+    },
+    /// Serve Prometheus metrics over HTTP, re-reading the ledger per scrape.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:9464")]
+        listen: String,
+        #[command(flatten)]
+        dims: Dims,
+    },
+}
+
+#[derive(clap::Args)]
+struct Dims {
+    /// Metric labels, comma-separated: tenant, session, task, sandbox, node,
+    /// runtime, state or label:<key>. Session, task and sandbox create one
+    /// series per value.
+    #[arg(long = "labels", default_value = "tenant,node,state", value_parser = parse_dims)]
+    dims: DimList,
+}
+
+/// A newtype so clap parses the whole comma-separated list as one value.
+#[derive(Clone)]
+struct DimList(Vec<Dimension>);
+
+fn parse_dims(s: &str) -> Result<DimList, String> {
+    Dimension::parse_list(s).map(DimList)
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    Prometheus,
+    OtlpJson,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -80,17 +128,57 @@ fn main() -> anyhow::Result<()> {
         Some(p) => load_model(p)?,
         None => PriceModel::default(),
     };
-    let cutoff = match &cli.since {
-        Some(s) => now_ms().saturating_sub(parse_window_ms(s)?),
-        None => 0,
+    let window_ms = cli.since.as_deref().map(parse_window_ms).transpose()?;
+    let load = || -> anyhow::Result<(Vec<UsageInterval>, Vec<CostRecord>)> {
+        let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
+        let intervals = read_ledger(&cli.ledger)?
+            .into_iter()
+            .filter(|i| i.end_ms >= cutoff)
+            .collect::<Vec<_>>();
+        let costs = model.price_all(&intervals);
+        Ok((intervals, costs))
     };
-    let intervals = read_ledger(&cli.ledger)?
-        .into_iter()
-        .filter(|i| i.end_ms >= cutoff)
-        .collect::<Vec<_>>();
-    let costs = model.price_all(&intervals);
 
-    match cli.cmd {
+    if let Cmd::Serve { listen, dims } = &cli.cmd {
+        if window_ms.is_some() {
+            bail!("--since would make served counters go down as the window slides; drop it");
+        }
+        return http::serve(listen, || {
+            let (is, cs) = load()?;
+            Ok(prometheus::render(&aggregate(
+                &is,
+                &cs,
+                &dims.dims.0,
+                &model.currency,
+            )))
+        });
+    }
+    let (intervals, costs) = load()?;
+
+    match &cli.cmd {
+        Cmd::Serve { .. } => unreachable!(),
+        Cmd::Export {
+            format,
+            dims,
+            endpoint,
+            service_name,
+        } => {
+            let snap = aggregate(&intervals, &costs, &dims.dims.0, &model.currency);
+            match (format, endpoint) {
+                (_, Some(url)) => {
+                    let body = otlp::request(&snap, now_ms(), service_name).to_string();
+                    let code = http::post_json(url, &body)?;
+                    eprintln!(
+                        "mvmeter: pushed {} series to {url} ({code})",
+                        snap.points.len()
+                    );
+                }
+                (Format::Prometheus, None) => print!("{}", prometheus::render(&snap)),
+                (Format::OtlpJson, None) => {
+                    println!("{}", otlp::request(&snap, now_ms(), service_name))
+                }
+            }
+        }
         Cmd::Intervals => {
             println!(
                 "{:<24} {:<12} {:<16} {:>8} {:>7} {:>12}",
@@ -108,7 +196,7 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        Cmd::Cost { by } | Cmd::Idle { by } => {
+        &Cmd::Cost { by } | &Cmd::Idle { by } => {
             let idle = matches!(cli.cmd, Cmd::Idle { .. });
             let mut groups: BTreeMap<String, (Rollup, BTreeSet<String>)> = BTreeMap::new();
             for (i, c) in intervals.iter().zip(&costs) {

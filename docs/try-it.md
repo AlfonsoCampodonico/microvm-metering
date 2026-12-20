@@ -48,3 +48,13 @@ sudo jailer --id vm1 --exec-file /usr/bin/firecracker \
 ```
 
 When the guest powers off, `mvmeter cost --by session` shows it.
+
+## 4. Metrics
+
+```bash
+./target/debug/mvmeter --ledger examples/intervals.jsonl --rates examples/price-model.json export
+./target/debug/mvmeter --ledger examples/intervals.jsonl serve --listen 127.0.0.1:9464 &
+curl -s localhost:9464/metrics | grep mvmeter_cost_total
+```
+
+See [metrics.md](metrics.md) for the metric list and an OTLP push.

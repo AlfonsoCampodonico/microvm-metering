@@ -9,7 +9,8 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 
 > **Status: M0 spike.** The host agent meters Firecracker microVMs from the
 > jailer's cgroup v2 tree and writes a local ledger; the CLI prices it. No
-> fleet aggregation, pause/snapshot tracking or exporters yet. See the
+> fleet aggregation or pause/snapshot tracking yet. The CLI can export
+> Prometheus and OpenTelemetry metrics ([docs/metrics.md](docs/metrics.md)). See the
 > [roadmap](docs/roadmap.md).
 
 ## Why
@@ -87,15 +88,28 @@ Identity comes from a sidecar file the orchestrator writes before boot,
  "labels": {"kind": "build"}, "vcpus": 2, "mem_mib": 4096, "tap": "tap-7f3a"}
 ```
 
+Prices come from a price model file: per-node rate cards, billing rounding
+and minimums, and per-tenant discounts. A bare rate card works too. See
+[docs/data-model.md](docs/data-model.md#price-model) and
+[examples/price-model.json](examples/price-model.json).
+
+To get the numbers into your monitoring stack:
+
+```bash
+mvmeter serve --listen 0.0.0.0:9464 --labels tenant,node,state     # Prometheus scrape
+mvmeter export --endpoint http://otel-collector:4318/v1/metrics    # OTLP/HTTP push
+```
+
 See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `crates/mvmeter-core` | Usage interval, rate card, cost records and rollups |
+| `crates/mvmeter-core` | Usage interval, rate card, price model, cost records and rollups |
 | `crates/mvmeter-agent` | Host agent: runtime adapters, cgroup readers, collector, ledger |
-| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals` |
+| `crates/mvmeter-export` | Metric aggregation, Prometheus text and OTLP JSON |
+| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve` |
 | `spec/` | Usage-interval JSON Schema, usable without the agent |
 | `docs/` | Problem, architecture, data model, roadmap |
 

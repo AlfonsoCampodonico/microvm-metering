@@ -6,6 +6,8 @@ Each milestone ends with something you can demo.
    Firecracker start and stop events and reads cgroup v2 stats.
    - Done: inotify cgroup watcher, collector, JSONL ledger, identity sidecars,
      `mvmeter cost | idle | intervals`, tests on fake and real cgroup v2.
+   - Done early (from M1/M2): price model (per-node rate cards, rounding,
+     minimums, adjustments), Prometheus `/metrics` and OTLP/HTTP JSON export.
    - Exit: correct intervals for 1,000 sandboxes of 5 to 60 seconds on a real
      Firecracker host, checked against VMM logs.
 2. **M1: MVP ledger.** SQLite store, static rate card file, graceful shutdown
