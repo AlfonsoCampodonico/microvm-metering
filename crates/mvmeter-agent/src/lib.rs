@@ -6,6 +6,10 @@
 //! `io.stat`) plus the counters of the VM's tap devices, and opens the next
 //! one. A 20-second sandbox that starts and stops between two metric
 //! scrapes is still measured exactly.
+//!
+//! The one periodic read is the optional idle sampler
+//! ([`Collector::with_idle_sampler`]): `cpu.stat` of each running sandbox
+//! every tick, to record when it sat idle, not how much it used.
 
 pub mod adapter;
 pub mod cgroup;

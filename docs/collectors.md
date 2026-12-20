@@ -1,8 +1,9 @@
 # Collectors
 
-The agent reads counters only at lifecycle boundaries (start, pause, resume,
+The agent reads counters at lifecycle boundaries (start, pause, resume,
 snapshot, restore, stop). Each interval stores the difference between the
-reading that opened it and the reading that closed it. Nothing is polled.
+reading that opened it and the reading that closed it. The only periodic
+read is the optional idle sampler below, and it changes no counter.
 
 ## cgroup v2
 
@@ -72,6 +73,42 @@ If the tap is gone before the final read, the interval keeps the last
 counters it saw, so the traffic since then is lost rather than reported as a
 negative number. A tap first found after the interval opened is assumed to be
 fresh (baseline zero).
+
+## Idle sampler
+
+A counter says how much CPU a sandbox used in an interval, not when. To
+answer "what would pausing after 30 s idle save?" exactly, the agent also
+reads `cpu.stat` `usage_usec` of each **running** sandbox every tick and
+calls the tick idle when the CPU it used was under a share of the vCPUs.
+Consecutive idle ticks are a stretch; the closed interval records the
+stretch lengths in `resources.idle`:
+
+```json
+"idle": {"sample_ms": 1000, "below_permille": 50, "min_ms": 1000,
+         "stretches_ms": [41000, 3000], "ends_idle": true}
+```
+
+| Flag | Env | Default | |
+| --- | --- | --- | --- |
+| `--idle-sample` | `MVMETER_IDLE_SAMPLE` | `1s` | Tick (`500ms`, `2s`, ...). `off` turns the sampler off. |
+| `--idle-below` | `MVMETER_IDLE_BELOW` | `5` | Percent of the vCPUs under which a tick is idle. |
+
+- Cost: one small file read per running sandbox per tick, and no wake-ups
+  while nothing runs. Paused and snapshotted intervals are not sampled.
+- Stretch ends are as precise as the tick. Interior stretches shorter than
+  one tick are not recorded; past 512 stretches in one interval the
+  shortest are dropped and `min_ms` is raised, so the record stays exact for
+  any timeout of at least `min_ms`.
+- `starts_idle` / `ends_idle` mark a stretch touching the interval's start
+  or end, so `mvmeter idle --what-if` can join stretches across intervals
+  that an agent restart split.
+- No stretches are recorded when vCPUs are unknown (idle has no meaning),
+  or when the final reading was lost (`stats_lost`). The interval metered
+  while the agent was down (`agent_restart`) has none either; a run that
+  includes one falls back to the estimated range.
+- The sampler measures host CPU of the VMM, so a guest spinning in a busy
+  loop is busy and a guest blocked on IO is idle, which is what a pause
+  policy would see.
 
 ## Testing
 

@@ -21,7 +21,8 @@ Each milestone ends with something you can demo.
      meters the time it was down (`agent_restart`, `missed_stop`).
    - Done: `mvmeter idle --what-if pause=30s|snapshot=5m`, a low/high
      estimate from interval data ([what-if.md](what-if.md)).
-   - Next: a per-VM idle sampler so the estimate is one number.
+   - Done: per-VM idle sampler in the agent (`--idle-sample`), so
+     `--what-if` gives one measured figure for sampled runs.
    - Exit: `mvmeter cost --by session --since 24h` and
      `mvmeter idle --what-if pause=30s` work on one node.
 3. **M2: Fleet.** Central aggregator, OTel metrics and CloudEvents export,

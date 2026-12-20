@@ -38,8 +38,38 @@ So the estimate brackets the answer:
   CPU under `--idle-below` percent of their vCPUs (5 by default).
 
 A narrow range means the answer barely depends on when the idle time fell;
-a wide one means it does. A per-VM idle sampler in the agent, recording idle
-stretches on each interval, is planned to turn the range into one number.
+a wide one means it does.
+
+## One number, from the idle sampler
+
+When the agent runs its idle sampler (on by default, `--idle-sample 1s`;
+see [collectors.md](collectors.md#idle-sampler)), each running interval
+records how long each idle stretch lasted. A run whose intervals all have
+stretches is **measured**: every stretch saves what is left of it after the
+timeout, low and high are the same, and the summary gives one figure:
+
+```
+Pausing after 30s idle would have saved $0.007888 (26.8% of total).
+Measured from the agent's idle samples (2 runs).
+```
+
+Two sandboxes with the same 10% CPU can come out very differently: one idle
+for a single 5-minute stretch saves most of it; one idle in 20-second gaps
+saves nothing at `pause=30s`.
+
+When only some runs were sampled (an older agent, the sampler off, a run
+spanning an agent outage), the measured runs count exactly in both columns
+and the rest are estimated:
+
+```
+Pausing after 30s idle would have saved $0.007888 to $0.020416 (17.9% to 46.3% of total).
+2 of 3 runs measured from the agent's idle samples; the rest are estimated:
+```
+
+For measured runs the idle threshold is the agent's `--idle-below` at
+sample time; the CLI's `--idle-below` only shapes the estimate. A timeout
+shorter than the recorded `min_ms` (normally one tick) also falls back to
+the estimate.
 
 ## How it is computed
 
