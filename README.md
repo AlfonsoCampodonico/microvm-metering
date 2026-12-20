@@ -7,14 +7,6 @@ events and host counters, and attributes that cost to the **tenant, session and
 task** that caused it. Think of it as OpenCost for short-lived, idle-heavy,
 VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 
-> **Status: v0.1.1, not yet validated on real hardware.** Everything below
-> runs and is tested against fake and real cgroup v2, a real tap and network
-> namespace, and a kind cluster with a fake Kata RuntimeClass. It has **not**
-> yet been checked on a real KVM host against Firecracker, Cloud Hypervisor or
-> Kata, and its totals have not been reconciled against a real cloud bill.
-> Treat the numbers as unverified until that happens. See the
-> [roadmap](docs/roadmap.md) and [changelog](CHANGELOG.md).
-
 ## What works today
 
 | Area | What | Docs |
@@ -56,14 +48,10 @@ their own fleets have no open-source equivalent. More in
 
 ## How it works
 
-```
- Firecracker / jailer          mvmeter-agent (per host)                 mvmeter CLI
- ───────────────────          ────────────────────────                 ───────────
- mkdir cgroup  ───inotify──▶  track sandbox
- process enters ──populated=1─▶ open interval, read cpu.stat baseline
- process exits ──populated=0──▶ close interval: cpu.stat, memory.peak,  ──▶ cost / idle
-                               tap bytes, identity sidecar ──▶ ledger      by session…
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/how-it-works-dark.svg">
+  <img alt="The jailer creates a per-VM cgroup; mvmeter-agent sees it through inotify, opens an interval when populated=1, closes it when populated=0 with cpu.stat, memory.peak, tap bytes and the identity sidecar, and writes it to the ledger; the mvmeter CLI reads the ledger to report cost and idle time by tenant, session or task." src="docs/img/how-it-works-light.svg" width="100%">
+</picture>
 
 Cloud Hypervisor and Kata follow the same model with their own start and
 stop signals (event-monitor files, pod cgroups plus the pod watch).
@@ -80,23 +68,39 @@ history can be re-priced when rates or policies change. Schema:
 
 ## Quick start
 
+Install the published crates:
+
 ```bash
-cargo build --release
-
-# Price the bundled example ledger
-./target/release/mvmeter --ledger examples/intervals.jsonl cost --by session
-./target/release/mvmeter --ledger examples/intervals.jsonl --rates examples/rates.json idle --by tenant
-
-# Try the agent on real cgroup v2, no KVM needed (root)
-sudo CGROUP_ROOT=/sys/fs/cgroup/mvmeter-demo ./scripts/demo-cgroup.sh
+cargo install mvmeter          # the CLI: cost, idle, export, serve, fleet (any OS)
+cargo install mvmeter-agent    # the host agent (Linux only)
 ```
+
+Price an example ledger:
+
+```bash
+curl -sSLO https://raw.githubusercontent.com/AlfonsoCampodonico/microvm-metering/main/examples/intervals.jsonl
+curl -sSLO https://raw.githubusercontent.com/AlfonsoCampodonico/microvm-metering/main/examples/rates.json
+
+mvmeter --ledger intervals.jsonl cost --by session
+mvmeter --ledger intervals.jsonl --rates rates.json idle --by tenant
+```
+
+Try the agent on real cgroup v2, no KVM needed (Linux, root):
+
+```bash
+curl -sSLO https://raw.githubusercontent.com/AlfonsoCampodonico/microvm-metering/main/scripts/demo-cgroup.sh
+sudo BIN=$HOME/.cargo/bin CGROUP_ROOT=/sys/fs/cgroup/mvmeter-demo bash demo-cgroup.sh
+```
+
+To build from a checkout instead, `cargo build --release` puts both binaries in
+`target/release/`.
 
 On a Firecracker host, run the jailer with `--cgroup-version 2` and at least
 one `--cgroup` limit (that is what makes it create a per-VM cgroup), and start
 the agent next to it:
 
 ```bash
-sudo ./target/release/mvmeter-agent \
+sudo ~/.cargo/bin/mvmeter-agent \
   --cgroup-root /sys/fs/cgroup/firecracker \
   --identity-dir /run/mvmeter/identity \
   --ledger /var/lib/mvmeter/intervals.db   # the default; .jsonl also works, see docs/ledger.md

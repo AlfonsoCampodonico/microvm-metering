@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" role="img" aria-labelledby="t d">
+  <title id="t">How mvmeter meters a Firecracker sandbox</title>
+  <desc id="d">The jailer creates a cgroup, which the per-host mvmeter-agent sees through inotify and starts tracking. When a process enters the cgroup (populated=1) the agent opens an interval and reads the cpu.stat baseline. When the process exits (populated=0) it closes the interval with cpu.stat, memory.peak, tap bytes and the identity sidecar, and writes it to the ledger. The mvmeter CLI reads the ledger to report cost and idle time by tenant, session or task.</desc>
+  <style>
+    .bg { fill: #ffffff; }
+    .card { fill: #f6f8fa; stroke: #d0d7de; }
+    .card-agent { fill: #ddf4ff; stroke: #54aeff; }
+    .card-ledger { fill: #fff8c5; stroke: #d4a72c; }
+    .card-cli { fill: #dafbe1; stroke: #4ac26b; }
+    .head { fill: #1f2328; font: 600 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .sub { fill: #59636e; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .txt { fill: #1f2328; font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .code { fill: #1f2328; font: 13px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .lbl { fill: #0969da; font: 12px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .rule { stroke: #d0d7de; stroke-width: 1; }
+    .arrow { stroke: #0969da; stroke-width: 1.8; fill: none; }
+    .tip { fill: #0969da; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path class="tip" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1000" height="420" rx="12"/>
+
+  <!-- column headers -->
+  <text class="head" x="140" y="32" text-anchor="middle">Firecracker / jailer</text>
+  <text class="sub"  x="140" y="50" text-anchor="middle">per-VM cgroup v2</text>
+  <text class="head" x="530" y="32" text-anchor="middle">mvmeter-agent</text>
+  <text class="sub"  x="530" y="50" text-anchor="middle">one per host</text>
+  <text class="head" x="870" y="32" text-anchor="middle">mvmeter CLI</text>
+  <text class="sub"  x="870" y="50" text-anchor="middle">reports</text>
+  <line class="rule" x1="30" y1="62" x2="250" y2="62"/>
+  <line class="rule" x1="370" y1="62" x2="690" y2="62"/>
+  <line class="rule" x1="780" y1="62" x2="960" y2="62"/>
+
+  <!-- row 1 -->
+  <rect class="card" x="30" y="80" width="220" height="46" rx="8"/>
+  <text class="txt" x="140" y="108" text-anchor="middle">mkdir cgroup</text>
+  <rect class="card card-agent" x="370" y="80" width="320" height="46" rx="8"/>
+  <text class="txt" x="530" y="108" text-anchor="middle">track sandbox</text>
+  <line class="arrow" x1="250" y1="103" x2="368" y2="103" marker-end="url(#a)"/>
+  <text class="lbl" x="309" y="96" text-anchor="middle">inotify</text>
+
+  <!-- row 2 -->
+  <rect class="card" x="30" y="146" width="220" height="46" rx="8"/>
+  <text class="txt" x="140" y="174" text-anchor="middle">process enters</text>
+  <rect class="card card-agent" x="370" y="146" width="320" height="46" rx="8"/>
+  <text class="txt" x="530" y="174" text-anchor="middle">open interval, read <tspan class="code">cpu.stat</tspan> baseline</text>
+  <line class="arrow" x1="250" y1="169" x2="368" y2="169" marker-end="url(#a)"/>
+  <text class="lbl" x="309" y="162" text-anchor="middle">populated=1</text>
+
+  <!-- row 3 -->
+  <rect class="card" x="30" y="212" width="220" height="66" rx="8"/>
+  <text class="txt" x="140" y="250" text-anchor="middle">process exits</text>
+  <rect class="card card-agent" x="370" y="212" width="320" height="66" rx="8"/>
+  <text class="txt" x="530" y="238" text-anchor="middle">close interval: <tspan class="code">cpu.stat</tspan>, <tspan class="code">memory.peak</tspan>,</text>
+  <text class="txt" x="530" y="262" text-anchor="middle">tap bytes, identity sidecar</text>
+  <line class="arrow" x1="250" y1="245" x2="368" y2="245" marker-end="url(#a)"/>
+  <text class="lbl" x="309" y="238" text-anchor="middle">populated=0</text>
+
+  <!-- ledger -->
+  <line class="arrow" x1="530" y1="278" x2="530" y2="326" marker-end="url(#a)"/>
+  <text class="lbl" x="540" y="306">write</text>
+  <rect class="card card-ledger" x="420" y="328" width="220" height="58" rx="8"/>
+  <text class="txt" x="530" y="353" text-anchor="middle">ledger</text>
+  <text class="sub" x="530" y="373" text-anchor="middle">usage intervals (SQLite / JSONL)</text>
+
+  <!-- CLI -->
+  <line class="arrow" x1="640" y1="357" x2="778" y2="357" marker-end="url(#a)"/>
+  <text class="lbl" x="709" y="350" text-anchor="middle">read</text>
+  <rect class="card card-cli" x="780" y="318" width="180" height="78" rx="8"/>
+  <text class="code" x="870" y="345" text-anchor="middle">cost · idle</text>
+  <text class="sub" x="870" y="367" text-anchor="middle">by tenant, session</text>
+  <text class="sub" x="870" y="385" text-anchor="middle">or task</text>
+</svg>

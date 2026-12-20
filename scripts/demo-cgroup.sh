@@ -6,14 +6,19 @@ set -euo pipefail
 
 ROOT=${CGROUP_ROOT:-/sys/fs/cgroup/mvmeter-demo}
 LEDGER=${LEDGER:-$(mktemp -t mvmeter-demo.XXXX.jsonl)}
-BIN=${BIN:-target/debug}
+# BIN: directory holding mvmeter and mvmeter-agent (e.g. ~/.cargo/bin after
+# `cargo install`). Unset, the script builds the checkout and uses target/debug.
+BIN=${BIN:-}
 
 IDS=$(mktemp -d)
 for i in 1 2 3 4; do
   echo "{\"tenant\":\"demo\",\"session\":\"sess-$(( (i + 1) / 2 ))\",\"task\":\"task-$i\",\"vcpus\":1,\"mem_mib\":256}" > "$IDS/demo-$i.json"
 done
 
-cargo build -q
+if [ -z "$BIN" ]; then
+  cargo build -q
+  BIN=target/debug
+fi
 mkdir -p "$ROOT"
 "$BIN/mvmeter-agent" --cgroup-root "$ROOT" --ledger "$LEDGER" --identity-dir "$IDS" &
 AGENT=$!
