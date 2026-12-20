@@ -1,0 +1,30 @@
+{
+  "currency": "USD",
+  "default": {
+    "node_type": "example-x86-8vcpu-32gib",
+    "vcpu_second": 1.16e-05,
+    "gib_second": 1.3e-06,
+    "gb_month_stored": 0.08,
+    "gb_egress": 0.09
+  },
+  "billing": {
+    "granularity_secs": 1,
+    "minimum_secs": 10
+  },
+  "tokens": [
+    {
+      "model": "example-large*",
+      "input_per_mtok": 3.0,
+      "output_per_mtok": 15.0,
+      "cache_read_per_mtok": 0.3,
+      "cache_write_per_mtok": 3.75
+    },
+    {
+      "model": "example-small*",
+      "input_per_mtok": 0.8,
+      "output_per_mtok": 4.0,
+      "cache_read_per_mtok": 0.08,
+      "cache_write_per_mtok": 1.0
+    }
+  ]
+}
