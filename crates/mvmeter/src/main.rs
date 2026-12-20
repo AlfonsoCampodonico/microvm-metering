@@ -301,6 +301,9 @@ fn main() -> anyhow::Result<()> {
         Ok((intervals, costs))
     };
 
+    if !cli.spans.is_empty() && !matches!(cli.cmd, Cmd::Cost { .. } | Cmd::Tokens { .. }) {
+        bail!("--spans works with cost and tokens only");
+    }
     if let Cmd::Import { from } = &cli.cmd {
         return import(&cli.ledger, from);
     }
@@ -424,9 +427,6 @@ fn main() -> anyhow::Result<()> {
     }
     if let (Cmd::Cost { by }, Some((usage, tcosts))) = (&cli.cmd, &tokens) {
         return print_cost_with_tokens(*by, &intervals, &costs, usage, tcosts);
-    }
-    if tokens.is_some() && !matches!(cli.cmd, Cmd::Cost { .. }) {
-        bail!("--spans works with cost and tokens only");
     }
 
     match &cli.cmd {
