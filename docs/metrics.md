@@ -3,14 +3,15 @@
 `mvmeter` turns the interval ledger into metrics for Prometheus or any
 OpenTelemetry backend. It reads the ledger, prices it with the price model
 (`--rates`), groups it by the labels you choose, and emits cumulative
-counters. Nothing is kept in memory between scrapes, so the exporter can
-restart freely.
+counters. `serve` keeps running totals and reads only intervals added since
+the last scrape (see [ledger.md](ledger.md#how-serve-reads)); everything it
+holds can be rebuilt from the ledger, so it can restart freely.
 
 ## Prometheus
 
 ```bash
-# Long-running endpoint; re-reads the ledger on every scrape
-mvmeter --ledger /var/lib/mvmeter/intervals.jsonl --rates prices.json \
+# Long-running endpoint; each scrape reads only new intervals
+mvmeter --ledger /var/lib/mvmeter/intervals.db --rates prices.json \
   serve --listen 0.0.0.0:9464 --labels tenant,node,state
 
 # One-shot, e.g. for node_exporter's textfile collector

@@ -74,10 +74,10 @@ the agent next to it:
 sudo ./target/release/mvmeter-agent \
   --cgroup-root /sys/fs/cgroup/firecracker \
   --identity-dir /run/mvmeter/identity \
-  --ledger /var/lib/mvmeter/intervals.jsonl
+  --ledger /var/lib/mvmeter/intervals.db   # or .jsonl, see docs/ledger.md
 
-mvmeter cost --by session --since 24h
-mvmeter idle --by tenant
+mvmeter --ledger /var/lib/mvmeter/intervals.db cost --by session --since 24h
+mvmeter --ledger /var/lib/mvmeter/intervals.db idle --by tenant
 ```
 
 Identity comes from a sidecar file the orchestrator writes before boot,
@@ -115,7 +115,8 @@ See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 | `crates/mvmeter-core` | Usage interval, rate card, price model, cost records and rollups |
 | `crates/mvmeter-agent` | Host agent: runtime adapters, cgroup readers, collector, ledger |
 | `crates/mvmeter-export` | Metric aggregation, Prometheus text and OTLP JSON |
-| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve` |
+| `crates/mvmeter-store` | Interval ledgers: JSON lines and SQLite |
+| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve`, `import` |
 | `spec/` | Usage-interval JSON Schema, usable without the agent |
 | `docs/` | Problem, architecture, data model, roadmap |
 

@@ -15,6 +15,8 @@ Each milestone ends with something you can demo.
      Firecracker host, checked against VMM logs.
 2. **M1: MVP ledger.** SQLite store, static rate card file, graceful shutdown
    (flush open intervals on SIGTERM), and the pause simulator.
+   - Done: SQLite ledger (`mvmeter-store`), `mvmeter import` from JSONL,
+     incremental `serve` that reads only new intervals per scrape.
    - Exit: `mvmeter cost --by session --since 24h` and
      `mvmeter idle --what-if pause=30s` work on one node.
 3. **M2: Fleet.** Central aggregator, OTel metrics and CloudEvents export,

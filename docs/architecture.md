@@ -64,8 +64,8 @@ Firecracker that is a sidecar JSON file per jailer ID, which also carries the
 allocated vCPUs, memory and tap device. Without one, the collector falls back
 to `cpu.max` and `memory.max`. Later: Firecracker MMDS and pod annotations.
 
-**Ledger.** Append-only JSON lines, flushed per interval. SQLite on one node
-next, then Postgres or ClickHouse for a fleet. Cost records are always derived
+**Ledger.** JSON lines or SQLite on one node, picked by the `--ledger` path
+(see [ledger.md](ledger.md)); Postgres or ClickHouse for a fleet later. Cost records are always derived
 from intervals and can be rebuilt.
 
 **Aggregator (planned).** Central service that resolves sessions spanning many
