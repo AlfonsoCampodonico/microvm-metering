@@ -118,7 +118,8 @@ model are not applied here (they still apply to `cost`, `export` and
 `serve`).
 
 Each owner (`group_by`, default `tenant`) pays its sandboxes' **direct**
-cost: allocated vCPUs and memory, pod overhead, storage and egress. Three
+cost: allocated vCPUs and memory, pod overhead, storage, snapshots and
+egress. Three
 kinds of shared cost are then spread by policy, configured in an
 `allocation` section of the same price model file:
 

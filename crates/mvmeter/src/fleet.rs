@@ -500,7 +500,7 @@ fn print_cost(r: &FleetReport) {
         "VMM",
         "WARM POOL",
         "IDLE CAP",
-        "STOR+EGRESS",
+        "STORAGE+NET",
         "TOTAL"
     );
     for row in r.rows.iter().chain(std::iter::once(&r.totals)) {
@@ -517,7 +517,7 @@ fn print_cost(r: &FleetReport) {
             money(row.vmm_overhead),
             money(row.warm_pool),
             money(row.idle_capacity),
-            money(row.storage + row.egress),
+            money(row.storage + row.snapshot + row.egress),
             money(row.total),
         );
     }
