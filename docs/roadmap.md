@@ -8,6 +8,9 @@ Each milestone ends with something you can demo.
      `mvmeter cost | idle | intervals`, tests on fake and real cgroup v2.
    - Done early (from M1/M2): price model (per-node rate cards, rounding,
      minimums, adjustments), Prometheus `/metrics` and OTLP/HTTP JSON export.
+   - Also done: Cloud Hypervisor adapter (event-monitor file), pause and
+     resume from the cgroup freezer, and an event socket plus
+     `mvmeter-agent notify` for Firecracker API-socket pauses and snapshots.
    - Exit: correct intervals for 1,000 sandboxes of 5 to 60 seconds on a real
      Firecracker host, checked against VMM logs.
 2. **M1: MVP ledger.** SQLite store, static rate card file, graceful shutdown
@@ -23,8 +26,9 @@ Each milestone ends with something you can demo.
 5. **M4: Token join and v0.1.** Join OTel GenAI spans by session, a Grafana
    board, docs.
    - Exit: one end-to-end example (agent session → compute + tokens → total).
-6. **M5: Snapshots.** Firecracker API-socket adapter for pause, snapshot and
-   restore; storage cost for snapshotted state; a second runtime adapter.
+6. **M5: Snapshots.** Pause, snapshot and restore events are in (M0); still
+   to do: storage cost for snapshotted state, and carrying a session across
+   a restore into a new VMM.
    - Exit: one session spanning pause, snapshot and restore shows as one
      continuous cost line.
 

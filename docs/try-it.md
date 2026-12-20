@@ -49,7 +49,53 @@ sudo jailer --id vm1 --exec-file /usr/bin/firecracker \
 
 When the guest powers off, `mvmeter cost --by session` shows it.
 
-## 4. Metrics
+### Pause, resume and snapshots
+
+Firecracker pauses over its API socket and tells nobody, so whatever calls the
+API tells the agent right after the call succeeds:
+
+```bash
+curl --unix-socket /srv/jailer/firecracker/vm1/root/run/firecracker.socket \
+  -X PATCH http://localhost/vm -d '{"state": "Paused"}'
+sudo mvmeter-agent notify vm1 pause    # or write one JSON line to the socket
+```
+
+The socket is `/run/mvmeter/events.sock` (`--event-socket`, `none` to turn it
+off) and takes one JSON object per line, answering `ok` or `error: ...`:
+
+```json
+{"sandbox_id": "vm1", "event": "pause", "at_ms": 1766242800123}
+```
+
+`event` is `pause`, `resume`, `snapshot` or `restore` (`start` and `stop` too,
+for runtimes the agent can't watch). If you pause with the cgroup freezer
+instead (`echo 1 > /sys/fs/cgroup/firecracker/vm1/cgroup.freeze`), the agent
+sees it on its own and nothing needs to be sent.
+
+## 4. Cloud Hypervisor (Linux with KVM, root)
+
+Cloud Hypervisor reports its own lifecycle through `--event-monitor`. Give each
+VMM a file named after the sandbox in the agent's events directory, and put the
+VMM in a cgroup of the same name (Cloud Hypervisor doesn't create one):
+
+```bash
+sudo mvmeter-agent --runtimes firecracker,cloud-hypervisor \
+  --ch-events-dir /run/mvmeter/cloud-hypervisor \
+  --ch-cgroup-root /sys/fs/cgroup/cloud-hypervisor \
+  --identity-dir /run/mvmeter/identity --ledger /var/lib/mvmeter/intervals.jsonl &
+
+sudo mkdir -p /sys/fs/cgroup/cloud-hypervisor/vm2
+echo $$ | sudo tee /sys/fs/cgroup/cloud-hypervisor/vm2/cgroup.procs
+cloud-hypervisor --api-socket /run/ch-vm2.sock \
+  --event-monitor path=/run/mvmeter/cloud-hypervisor/vm2.events \
+  --cpus boot=2 --memory size=1G --kernel vmlinux --disk path=rootfs.img
+```
+
+`vm.booting` opens the interval; `vm.paused`, `vm.resumed`, `vm.snapshotted`
+and `vm.restored` split it; `vm.shutdown` closes it. Nothing needs to be sent
+to the event socket.
+
+## 5. Metrics
 
 ```bash
 ./target/debug/mvmeter --ledger examples/intervals.jsonl --rates examples/price-model.json export

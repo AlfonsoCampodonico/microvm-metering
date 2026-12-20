@@ -88,6 +88,12 @@ Identity comes from a sidecar file the orchestrator writes before boot,
  "labels": {"kind": "build"}, "vcpus": 2, "mem_mib": 4096, "tap": "tap-7f3a"}
 ```
 
+Pauses made through the Firecracker API socket are invisible on the host, so
+the orchestrator reports them: `mvmeter-agent notify vm1 pause` (or one JSON
+line to `/run/mvmeter/events.sock`). Cloud Hypervisor needs no help: add
+`--runtimes firecracker,cloud-hypervisor` and start each VMM with
+`--event-monitor path=/run/mvmeter/cloud-hypervisor/<id>.events`.
+
 Prices come from a price model file: per-node rate cards, billing rounding
 and minimums, and per-tenant discounts. A bare rate card works too. See
 [docs/data-model.md](docs/data-model.md#price-model) and

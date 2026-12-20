@@ -22,10 +22,27 @@ sandbox ID and its cgroup. Everything runtime-specific lives here.
   tree with inotify: a new directory is a new sandbox; `populated 1` in its
   `cgroup.events` is start; `populated 0` is stop. The kernel raises a modify
   event on each flip, so there is no polling and no sampling gap.
-- *Firecracker API socket (planned).* Pause/resume and snapshot/restore go
-  through the API socket and never touch cgroups.
-- *Cloud Hypervisor, Kata (planned).* Kata on Kubernetes maps a pod sandbox to
-  a VM; identity comes from pod labels and annotations.
+  `frozen 1` while populated is a pause through the cgroup freezer, and
+  `frozen 0` is the resume.
+- *Event socket (implemented).* Firecracker pauses, resumes, snapshots and
+  restores over its API socket without touching cgroups or emitting any
+  event. The orchestrator that makes the call sends one JSON line to
+  `/run/mvmeter/events.sock` (or runs `mvmeter-agent notify <id> pause`).
+  Push, not poll: a 200 ms pause is as exact as a 2 hour one.
+- *Cloud Hypervisor (implemented).* Each VMM writes its lifecycle to an
+  `--event-monitor` file, `<events-dir>/<id>.events`, which the adapter
+  follows with inotify. `vm.booting` is start; `vm.paused`, `vm.resumed`,
+  `vm.snapshotted` and `vm.restored` split the interval; `vm.shutdown`,
+  `vm.deleted` and `vmm.shutdown` are stop. Event offsets are anchored to
+  wall-clock time with the file's mtime. Cloud Hypervisor creates no cgroup,
+  so the orchestrator places each VMM in `<ch-cgroup-root>/<id>`.
+- *Kata (planned).* Kata on Kubernetes maps a pod sandbox to a VM; identity
+  comes from pod labels and annotations.
+
+Each adapter runs on its own thread and feeds one channel; the agent keeps a
+collector per runtime so every interval records where it ran. If an adapter
+stops, the agent flushes open intervals and exits non-zero so its supervisor
+restarts it.
 
 **Collector** (`mvmeter-agent::collector`). On every event it closes the
 sandbox's open interval with a fresh read of `cpu.stat` (`usage_usec`),
