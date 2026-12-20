@@ -13,15 +13,21 @@
 //!   "billing": { "granularity_secs": 1, "minimum_secs": 60 },
 //!   "adjustments": [
 //!     { "name": "acme-commit", "match": { "tenant": "acme" }, "multiplier": 0.8 }
+//!   ],
+//!   "tokens": [
+//!     { "model": "example-large-*", "input_per_mtok": 3.0, "output_per_mtok": 15.0 }
 //!   ]
 //! }
 //! ```
+//!
+//! `tokens` prices model calls (see [`crate::tokens`]). They are list
+//! prices: `adjustments` apply to sandbox usage only.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CostRecord, RateCard, UsageInterval};
+use crate::{CostRecord, RateCard, TokenCost, TokenPrice, TokenUsage, UsageInterval};
 
 /// How billable time is derived from wall-clock time.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -116,6 +122,9 @@ pub struct PriceModel {
     pub billing: BillingRules,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adjustments: Vec<Adjustment>,
+    /// Model token prices, first match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<TokenPrice>,
 }
 
 fn default_currency() -> String {
@@ -137,6 +146,7 @@ impl From<RateCard> for PriceModel {
             nodes: BTreeMap::new(),
             billing: BillingRules::default(),
             adjustments: vec![],
+            tokens: vec![],
         }
     }
 }
@@ -175,7 +185,24 @@ impl PriceModel {
                 ));
             }
         }
+        for t in &self.tokens {
+            errs.extend(t.validate());
+        }
         errs
+    }
+
+    /// The token price for a model call, if any matches.
+    pub fn token_price_for(&self, u: &TokenUsage) -> Option<&TokenPrice> {
+        self.tokens.iter().find(|t| t.matches(u))
+    }
+
+    /// Price one model call. Calls no price matches cost nothing and come
+    /// back with `priced: false`.
+    pub fn price_tokens(&self, u: &TokenUsage) -> TokenCost {
+        match self.token_price_for(u) {
+            Some(p) => p.price(u),
+            None => TokenCost::unpriced(u),
+        }
     }
 
     fn card_by_type(&self, ty: &str) -> Option<&RateCard> {
@@ -354,6 +381,27 @@ mod tests {
         assert_eq!(acme.compute, 10.0);
         assert_eq!(other.compute, 20.0);
         assert_eq!(acme.total(), 10.0);
+    }
+
+    #[test]
+    fn token_prices_parse_and_first_match_wins() {
+        let m = PriceModel::from_json(
+            r#"{"default":{"node_type":"x","vcpu_second":1,"gib_second":0,"gb_month_stored":0,"gb_egress":0},
+                "tokens":[{"model":"big-*","input_per_mtok":2,"output_per_mtok":4},
+                          {"model":"*","input_per_mtok":1,"output_per_mtok":1}]}"#,
+        )
+        .unwrap();
+        assert!(m.validate().is_empty());
+        let u = TokenUsage {
+            model: Some("big-1".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(m.price_tokens(&u).total(), 6.0);
+        let none = PriceModel::default().price_tokens(&u);
+        assert!(!none.priced);
+        assert_eq!(none.total(), 0.0);
     }
 
     #[test]
