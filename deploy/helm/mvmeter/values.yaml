@@ -85,6 +85,9 @@ exporter:
   # requireClientCert. Off: the exporter runs with --no-fleet-api.
   fleetApi:
     enabled: false
+  # Extra `mvmeter serve` flags, e.g. --spans=/var/lib/mvmeter/spans.jsonl
+  # (token metrics, docs/tokens.md) or --require-post-quantum.
+  extraArgs: []
   # Same uid as the agent: SQLite readers write the -shm file the agent
   # created. No capabilities, read-only root filesystem.
   securityContext:

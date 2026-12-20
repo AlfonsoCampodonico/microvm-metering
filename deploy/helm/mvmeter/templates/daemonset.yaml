@@ -180,6 +180,9 @@ spec:
             {{- if not .Values.exporter.fleetApi.enabled }}
             - --no-fleet-api
             {{- end }}
+            {{- range .Values.exporter.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
           env:
             # /v1/node reports it; must match the agent's --node.
             - name: NODE_NAME

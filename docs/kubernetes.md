@@ -66,6 +66,11 @@ are under `agent.kata`.
 - Prices: put a price model under `exporter.priceModel` (rendered to a
   ConfigMap) or point `exporter.existingPriceModelConfigMap` at one with a
   `price-model.json` key.
+- Other `serve` flags: `exporter.extraArgs`, e.g.
+  `--spans=/var/lib/mvmeter/spans.jsonl` for token metrics
+  ([tokens.md](tokens.md)); the file must be under `agent.dataDir`, the only
+  host path the exporter mounts. `agent.extraArgs` does the same for
+  `mvmeter-agent` (e.g. `--idle-sample=off`).
 
 Each node reports only its own ledger, so sum across instances in queries:
 
