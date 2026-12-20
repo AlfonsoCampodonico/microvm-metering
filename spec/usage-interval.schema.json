@@ -30,16 +30,27 @@
         "vcpu_alloc": { "type": "integer", "minimum": 0, "description": "vCPUs allocated to the guest. 0 means unknown." },
         "cpu_usage_usec": { "type": "integer", "minimum": 0, "description": "Host CPU time consumed during the interval (cgroup v2 cpu.stat usage_usec delta)." },
         "mem_alloc_bytes": { "type": "integer", "minimum": 0, "description": "Guest memory allocated. 0 means unknown." },
-        "mem_peak_bytes": { "type": "integer", "minimum": 0, "description": "cgroup memory.peak at interval close." },
+        "mem_peak_bytes": { "type": "integer", "minimum": 0, "description": "memory.peak over the interval (lifetime if flagged mem_peak_lifetime)." },
         "disk_bytes": { "type": "integer", "minimum": 0 },
         "net_tx_bytes": { "type": "integer", "minimum": 0, "description": "Bytes the guest sent." },
-        "net_rx_bytes": { "type": "integer", "minimum": 0, "description": "Bytes the guest received." }
+        "net_rx_bytes": { "type": "integer", "minimum": 0, "description": "Bytes the guest received." },
+        "cpu_user_usec": { "type": "integer", "minimum": 0, "description": "cpu.stat user_usec delta." },
+        "cpu_system_usec": { "type": "integer", "minimum": 0, "description": "cpu.stat system_usec delta." },
+        "cpu_throttled_usec": { "type": "integer", "minimum": 0, "description": "cpu.stat throttled_usec delta: time spent over the cpu.max quota." },
+        "mem_swap_peak_bytes": { "type": "integer", "minimum": 0, "description": "memory.swap.peak over the interval (lifetime if flagged mem_peak_lifetime)." },
+        "oom_kills": { "type": "integer", "minimum": 0, "description": "memory.events oom_kill delta." },
+        "io_read_bytes": { "type": "integer", "minimum": 0, "description": "io.stat rbytes delta, summed over devices." },
+        "io_write_bytes": { "type": "integer", "minimum": 0, "description": "io.stat wbytes delta, summed over devices." },
+        "io_read_ops": { "type": "integer", "minimum": 0, "description": "io.stat rios delta." },
+        "io_write_ops": { "type": "integer", "minimum": 0, "description": "io.stat wios delta." },
+        "net_tx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest sent." },
+        "net_rx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest received." }
       }
     },
     "flags": {
       "type": "array",
       "description": "Data-quality markers.",
-      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown"] }
+      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "mem_peak_lifetime"] }
     }
   }
 }

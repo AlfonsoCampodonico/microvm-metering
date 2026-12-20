@@ -27,11 +27,25 @@ change. Schema: [`spec/usage-interval.schema.json`](../spec/usage-interval.schem
     "mem_peak_bytes": 1610612736,
     "disk_bytes": 0,
     "net_tx_bytes": 52428800,
-    "net_rx_bytes": 314572800
+    "net_rx_bytes": 314572800,
+    "cpu_user_usec": 12000000,
+    "cpu_system_usec": 6400000,
+    "cpu_throttled_usec": 0,
+    "mem_swap_peak_bytes": 0,
+    "oom_kills": 0,
+    "io_read_bytes": 104857600,
+    "io_write_bytes": 20971520,
+    "io_read_ops": 2100,
+    "io_write_ops": 640,
+    "net_tx_packets": 41000,
+    "net_rx_packets": 230000
   },
   "flags": []
 }
 ```
+
+Where each resource comes from, and its caveats, is in
+[collectors.md](collectors.md).
 
 | Concept | Meaning |
 | --- | --- |
