@@ -177,6 +177,8 @@ pub struct OwnerRow {
     /// Kubernetes pod overhead (RuntimeClass), from the intervals.
     pub pod_overhead: f64,
     pub storage: f64,
+    /// Snapshot storage held (see `Resources::snapshot_bytes`).
+    pub snapshot: f64,
     pub egress: f64,
     /// The share of `compute` that sat idle (informational, inside compute).
     pub idle_compute: f64,
@@ -195,6 +197,7 @@ impl OwnerRow {
             + self.memory
             + self.pod_overhead
             + self.storage
+            + self.snapshot
             + self.egress
             + self.vmm_overhead
             + self.warm_pool
@@ -208,6 +211,7 @@ impl OwnerRow {
         self.memory += o.memory;
         self.pod_overhead += o.pod_overhead;
         self.storage += o.storage;
+        self.snapshot += o.snapshot;
         self.egress += o.egress;
         self.idle_compute += o.idle_compute;
         self.vmm_overhead += o.vmm_overhead;
@@ -328,6 +332,7 @@ pub fn allocate(
         row.memory += c.memory;
         row.pod_overhead += c.overhead;
         row.storage += c.storage;
+        row.snapshot += c.snapshot;
         row.egress += c.egress;
         row.idle_compute += c.idle_compute;
         if cfg.vmm_overhead.policy.is_some() {
