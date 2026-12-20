@@ -105,6 +105,7 @@ fn data(i: &UsageInterval, c: &CostRecord, currency: &str) -> Value {
             "storage": c.storage,
             "egress": c.egress,
             "overhead": c.overhead,
+            "snapshot": c.snapshot,
             "idle_compute": c.idle_compute,
             "total": c.total(),
         }),

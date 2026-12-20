@@ -79,6 +79,7 @@ may be added at any time; ignore the ones you don't know.
     "storage": 0.0,
     "egress": 0.0037748736,
     "overhead": 0.0,
+    "snapshot": 0.0,
     "idle_compute": 0.00036556,
     "total": 0.0044337536
   }
@@ -93,7 +94,7 @@ may be added at any time; ignore the ones you don't know.
   in every state. `net_egress_bytes` repeats `resources.net_tx_bytes`.
 - **`cost`**: the interval priced with `--rates` (see
   [data-model.md](data-model.md)). `total` is compute + memory + storage +
-  egress + overhead; `idle_compute` is the part of `compute` spent idle, not
+  egress + overhead + snapshot; `idle_compute` is the part of `compute` spent idle, not
   an extra charge. Figures are floating point in the price model's currency.
 
 `flags` and `identity.labels` are left out when empty, and `overhead_*`
