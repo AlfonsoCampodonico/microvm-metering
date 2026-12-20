@@ -1,6 +1,6 @@
 [package]
 name = "mvmeter-export"
-description = "Prometheus and OpenTelemetry export of priced microVM usage intervals"
+description = "Prometheus, OpenTelemetry and CloudEvents export of priced microVM usage intervals"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

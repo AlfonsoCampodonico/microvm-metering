@@ -1,4 +1,5 @@
-//! Export priced usage intervals as metrics.
+//! Export priced usage intervals as metrics, or as CloudEvents for billing
+//! systems ([`cloudevents`]).
 //!
 //! The ledger is append-only, so totals computed over it only grow: every
 //! metric here is a cumulative counter (plus one freshness gauge). One-shot
@@ -11,6 +12,7 @@
 //! `tenant`, `node`, `state` and `runtime` for long-lived scrapes.
 
 pub mod aggregate;
+pub mod cloudevents;
 pub mod otlp;
 pub mod prometheus;
 
