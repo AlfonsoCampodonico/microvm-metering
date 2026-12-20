@@ -17,7 +17,7 @@ pub mod ledger;
 pub mod net;
 pub mod notify;
 
-pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter};
+pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta};
 pub use collector::Collector;
 
 /// Milliseconds since the Unix epoch.

@@ -8,7 +8,7 @@ use std::{
 use mvmeter_core::{Identity, Resources, SandboxState, UsageInterval};
 
 use crate::{
-    adapter::{LifecycleEvent, LifecycleKind},
+    adapter::{LifecycleEvent, LifecycleKind, SandboxMeta},
     cgroup::{self, CpuStat, IoStat, PeakReader},
     identity::Sidecar,
     net::{NetCounters, NetPaths, TapMeter},
@@ -33,6 +33,8 @@ struct Open {
     identity: Identity,
     vcpus: u32,
     mem_bytes: u64,
+    overhead_cpu_millis: u64,
+    overhead_mem_bytes: u64,
     mem_peak: Option<PeakReader>,
     swap_peak: Option<PeakReader>,
     /// The cgroup was fresh when this interval opened, so a lifetime peak
@@ -55,6 +57,9 @@ pub struct Collector {
     /// Sandboxes whose taps were not found at start, with the time after
     /// which [`Collector::discover_taps`] stops looking.
     tap_search: HashMap<String, u64>,
+    /// Adapter-supplied metadata per running sandbox, kept from `Start` so
+    /// later transitions without it (freezer, event socket) keep identity.
+    metas: HashMap<String, SandboxMeta>,
     seq: u64,
 }
 
@@ -71,6 +76,7 @@ impl Collector {
             open: HashMap::new(),
             nets: HashMap::new(),
             tap_search: HashMap::new(),
+            metas: HashMap::new(),
             seq: 0,
         }
     }
@@ -135,6 +141,24 @@ impl Collector {
     /// Apply one event. Returns the interval it closed, if any.
     pub fn handle(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
         use LifecycleKind::*;
+        let closed = self.apply(ev);
+        match (&ev.meta, ev.kind) {
+            (_, Stop) => {
+                self.metas.remove(&ev.sandbox_id);
+            }
+            (Some(m), _) => {
+                self.metas.insert(ev.sandbox_id.clone(), (**m).clone());
+            }
+            (None, Start) => {
+                self.metas.remove(&ev.sandbox_id);
+            }
+            (None, _) => {}
+        }
+        closed
+    }
+
+    fn apply(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
+        use LifecycleKind::*;
         match ev.kind {
             Start => {
                 // A duplicate start closes whatever was open, so nothing is lost.
@@ -172,9 +196,11 @@ impl Collector {
                     cgroup_path: cgroup,
                     partial_start: false,
                     missed_start: false,
+                    meta: None,
                 })?;
                 self.nets.remove(&i.sandbox_id);
                 self.tap_search.remove(&i.sandbox_id);
+                self.metas.remove(&i.sandbox_id);
                 i.flags.push("agent_shutdown".into());
                 Some(i)
             })
@@ -195,8 +221,12 @@ impl Collector {
         let sidecar = Sidecar::load(self.identity_dir.as_deref(), &ev.sandbox_id);
         let taps = sidecar.all_taps();
         let netns = sidecar.netns.clone();
-        // A missed run sits in a fresh cgroup: its baseline is zero.
-        let sample = if ev.missed_start {
+        // A missed run sits in a fresh cgroup: its baseline is zero. So
+        // does a start the adapter saw from the cgroup's creation.
+        let fresh_start = ev.kind == LifecycleKind::Start
+            && !ev.partial_start
+            && ev.meta.as_ref().is_some_and(|m| m.cgroup_fresh);
+        let sample = if ev.missed_start || fresh_start {
             Sample::default()
         } else {
             self.sample(
@@ -208,16 +238,35 @@ impl Collector {
             )
             .unwrap_or_default()
         };
-        let vcpus = sidecar
+        let known = match (&ev.meta, ev.kind) {
+            (Some(m), _) => Some((**m).clone()),
+            (None, LifecycleKind::Start) => None,
+            (None, _) => self.metas.get(&ev.sandbox_id).cloned(),
+        };
+        let has_meta = known.is_some();
+        let meta = known.unwrap_or_default();
+        // With overhead in the picture, the cgroup limit covers workload
+        // plus overhead, so it is only a fallback when there is none.
+        let cgroup_ok = meta.overhead_cpu_millis == 0 && meta.overhead_mem_bytes == 0;
+        let vcpus = meta
             .vcpus
-            .or_else(|| cgroup::cpu_max_vcpus(&ev.cgroup_path))
+            .or(sidecar.vcpus)
+            .or_else(|| {
+                cgroup_ok
+                    .then(|| cgroup::cpu_max_vcpus(&ev.cgroup_path))
+                    .flatten()
+            })
             .unwrap_or(0);
-        let mem_bytes = sidecar
-            .mem_mib
-            .map(|m| m * 1024 * 1024)
-            .or_else(|| cgroup::memory_max_bytes(&ev.cgroup_path))
+        let mem_bytes = meta
+            .mem_bytes
+            .or(sidecar.mem_mib.map(|m| m * 1024 * 1024))
+            .or_else(|| {
+                cgroup_ok
+                    .then(|| cgroup::memory_max_bytes(&ev.cgroup_path))
+                    .flatten()
+            })
             .unwrap_or(0);
-        let mut flags = Vec::new();
+        let mut flags = meta.flags.clone();
         if ev.partial_start {
             flags.push("partial_start".into());
         }
@@ -233,14 +282,20 @@ impl Collector {
                 base: sample,
                 last: sample,
                 cgroup: ev.cgroup_path.clone(),
-                identity: Identity {
-                    tenant: sidecar.tenant,
-                    session: sidecar.session,
-                    task: sidecar.task,
-                    labels: sidecar.labels,
+                identity: if has_meta {
+                    meta.identity
+                } else {
+                    Identity {
+                        tenant: sidecar.tenant,
+                        session: sidecar.session,
+                        task: sidecar.task,
+                        labels: sidecar.labels,
+                    }
                 },
                 vcpus,
                 mem_bytes,
+                overhead_cpu_millis: meta.overhead_cpu_millis,
+                overhead_mem_bytes: meta.overhead_mem_bytes,
                 mem_peak: PeakReader::open(&ev.cgroup_path.join("memory.peak")).ok(),
                 swap_peak: PeakReader::open(&ev.cgroup_path.join("memory.swap.peak")).ok(),
                 fresh_cgroup,
@@ -310,8 +365,8 @@ impl Collector {
                 io_write_ops: e.io.wios.saturating_sub(b.io.wios),
                 net_tx_packets: e.net.rx_packets.saturating_sub(b.net.rx_packets),
                 net_rx_packets: e.net.tx_packets.saturating_sub(b.net.tx_packets),
-                overhead_cpu_millis: 0,
-                overhead_mem_bytes: 0,
+                overhead_cpu_millis: open.overhead_cpu_millis,
+                overhead_mem_bytes: open.overhead_mem_bytes,
             },
             flags: open.flags,
         })

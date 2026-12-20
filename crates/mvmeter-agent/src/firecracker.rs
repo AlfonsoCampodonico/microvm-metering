@@ -131,6 +131,7 @@ impl CgroupWatcher {
             cgroup_path: w.path.clone(),
             partial_start,
             missed_start,
+            meta: None,
         };
         match (w.running, populated) {
             (false, true) => {
@@ -193,6 +194,7 @@ impl CgroupWatcher {
                     cgroup_path: w.path,
                     partial_start: false,
                     missed_start: false,
+                    meta: None,
                 });
             }
         }

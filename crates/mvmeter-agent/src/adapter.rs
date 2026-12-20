@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use mvmeter_core::Identity;
+
 /// Lifecycle transitions a runtime adapter can report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleKind {
@@ -27,6 +29,31 @@ pub struct LifecycleEvent {
     /// unknown, so the interval is near zero length, but its CPU and memory
     /// counters are complete because the cgroup was fresh.
     pub missed_start: bool,
+    /// Who the sandbox belongs to and what it was given, when the adapter
+    /// knows (e.g. from the Kubernetes pod). `None` falls back to the
+    /// identity sidecar and the cgroup limits. Read on `Start` and on every
+    /// later transition, so an adapter that learns it late can still fill it.
+    pub meta: Option<Box<SandboxMeta>>,
+}
+
+/// Identity and allocation an adapter got from its orchestrator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxMeta {
+    pub identity: Identity,
+    /// Workload vCPUs (not counting overhead).
+    pub vcpus: Option<u32>,
+    /// Workload memory in bytes (not counting overhead).
+    pub mem_bytes: Option<u64>,
+    /// Runtime overhead, e.g. Kubernetes `spec.overhead.cpu`, in millicores.
+    pub overhead_cpu_millis: u64,
+    /// Runtime overhead memory, e.g. `spec.overhead.memory`.
+    pub overhead_mem_bytes: u64,
+    /// Data-quality markers to put on every interval of this sandbox.
+    pub flags: Vec<String>,
+    /// The adapter saw the cgroup created, so every counter in it started
+    /// at zero. A `Start` then takes a zero baseline even if it is reported
+    /// a little late (e.g. while the adapter waited for pod metadata).
+    pub cgroup_fresh: bool,
 }
 
 /// A thin per-runtime shim (Firecracker, Cloud Hypervisor, Kata, ...).

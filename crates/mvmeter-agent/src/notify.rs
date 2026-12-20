@@ -111,6 +111,7 @@ impl Router {
                 at_ms: n.at_ms.unwrap_or_else(now_ms),
                 partial_start: false,
                 missed_start: false,
+                meta: None,
             },
         ))
     }

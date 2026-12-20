@@ -197,6 +197,7 @@ impl EventMonitorWatcher {
                     cgroup_path,
                     partial_start: false,
                     missed_start: false,
+                    meta: None,
                 });
             }
         }
@@ -294,6 +295,7 @@ impl EventMonitorWatcher {
                     cgroup_path: cgroup_path.clone(),
                     partial_start: false,
                     missed_start: false,
+                    meta: None,
                 });
             }
         }
@@ -307,6 +309,7 @@ impl EventMonitorWatcher {
                 cgroup_path,
                 partial_start: true,
                 missed_start: false,
+                meta: None,
             };
             let follow_up = match f.state {
                 VmState::Paused => Some(LifecycleKind::Pause),
