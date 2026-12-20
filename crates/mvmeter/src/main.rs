@@ -1,6 +1,7 @@
 //! `mvmeter`: price and summarize a ledger of usage intervals.
 
 mod http;
+mod tls;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -73,6 +74,17 @@ enum Cmd {
     Serve {
         #[arg(long, default_value = "127.0.0.1:9464")]
         listen: String,
+        /// PEM certificate chain; with --tls-key, serves HTTPS. Reloaded
+        /// when the file changes.
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for --tls-cert.
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// PEM CA bundle; when set, scrapers must present a client
+        /// certificate signed by it (mutual TLS).
+        #[arg(long, requires = "tls_cert")]
+        tls_client_ca: Option<PathBuf>,
         #[command(flatten)]
         dims: Dims,
     },
@@ -165,11 +177,26 @@ fn main() -> anyhow::Result<()> {
         Ok((intervals, costs))
     };
 
-    if let Cmd::Serve { listen, dims } = &cli.cmd {
+    if let Cmd::Serve {
+        listen,
+        dims,
+        tls_cert,
+        tls_key,
+        tls_client_ca,
+    } = &cli.cmd
+    {
         if window_ms.is_some() {
             bail!("--since would make served counters go down as the window slides; drop it");
         }
-        return http::serve(listen, || {
+        let tls = match (tls_cert, tls_key) {
+            (Some(cert), Some(key)) => Some(tls::Reloader::new(tls::TlsFiles {
+                cert: cert.clone(),
+                key: key.clone(),
+                client_ca: tls_client_ca.clone(),
+            })?),
+            _ => None,
+        };
+        return http::serve(listen, tls, || {
             let (is, cs) = load()?;
             Ok(prometheus::render(&aggregate(
                 &is,

@@ -18,8 +18,27 @@ mvmeter export --format prometheus > /var/lib/node_exporter/mvmeter.prom.$$ \
   && mv /var/lib/node_exporter/mvmeter.prom.$$ /var/lib/node_exporter/mvmeter.prom
 ```
 
-`serve` answers `GET /metrics` and `GET /healthz`. It speaks plain HTTP; put
-TLS or auth in front of it (or use a NetworkPolicy) if you need them.
+`serve` answers `GET /metrics` and `GET /healthz`, over plain HTTP by
+default. For HTTPS, and optionally mutual TLS:
+
+```bash
+mvmeter serve --listen 0.0.0.0:9464 \
+  --tls-cert /etc/mvmeter/tls/tls.crt --tls-key /etc/mvmeter/tls/tls.key \
+  --tls-client-ca /etc/mvmeter/tls/ca.crt   # optional: require client certs
+```
+
+The certificate files are re-read when they change, so a cert-manager
+Secret mounted as a volume rotates without a restart. If a rotation is
+half-written (new cert, old key), the previous certificate keeps serving
+until both files match. The matching Prometheus scrape config:
+
+```yaml
+scheme: https
+tls_config:
+  ca_file: /etc/prometheus/mvmeter-ca.crt
+  cert_file: /etc/prometheus/client.crt   # only with --tls-client-ca
+  key_file: /etc/prometheus/client.key
+```
 
 ## OpenTelemetry
 

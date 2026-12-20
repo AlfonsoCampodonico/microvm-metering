@@ -2,8 +2,8 @@
 //! client over http or https.
 
 use std::{
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
     path::PathBuf,
     time::Duration,
 };
@@ -11,43 +11,66 @@ use std::{
 use anyhow::{bail, Context};
 
 /// Serve `GET /metrics` on `listen` forever, calling `render` per scrape.
-/// Requests are handled one at a time, which is plenty for a scraper.
-pub fn serve(listen: &str, render: impl Fn() -> anyhow::Result<String>) -> anyhow::Result<()> {
+/// With `tls`, every connection is HTTPS. Requests are handled one at a
+/// time, which is plenty for a scraper.
+pub fn serve(
+    listen: &str,
+    mut tls: Option<crate::tls::Reloader>,
+    render: impl Fn() -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("binding {listen}"))?;
-    eprintln!("mvmeter: serving metrics on http://{listen}/metrics");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("mvmeter: serving metrics on {scheme}://{listen}/metrics");
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+        let Ok(stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let path = match read_request_path(&stream) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let (status, ctype, body) = match path.as_str() {
-            "/metrics" => match render() {
-                Ok(b) => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", b),
-                Err(e) => {
-                    eprintln!("mvmeter: scrape failed: {e:#}");
-                    (
-                        "500 Internal Server Error",
-                        "text/plain",
-                        format!("{e:#}\n"),
-                    )
-                }
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let result = match tls.as_mut() {
+            None => handle(stream, &render),
+            Some(r) => match rustls::ServerConnection::new(r.config()) {
+                Ok(conn) => handle(rustls::StreamOwned::new(conn, stream), &render),
+                Err(e) => Err(e.into()),
             },
-            "/healthz" => ("200 OK", "text/plain", "ok\n".into()),
-            _ => ("404 Not Found", "text/plain", "try /metrics\n".into()),
         };
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        if let Err(e) = result {
+            // Handshake failures, scanners, timeouts: log and move on.
+            eprintln!("mvmeter: connection error: {e:#}");
+        }
     }
     Ok(())
 }
 
+fn handle<S: Read + Write>(
+    mut stream: S,
+    render: &impl Fn() -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
+    let path = read_request_path(&mut stream)?;
+    let (status, ctype, body) = match path.as_str() {
+        "/metrics" => match render() {
+            Ok(b) => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", b),
+            Err(e) => {
+                eprintln!("mvmeter: scrape failed: {e:#}");
+                (
+                    "500 Internal Server Error",
+                    "text/plain",
+                    format!("{e:#}\n"),
+                )
+            }
+        },
+        "/healthz" => ("200 OK", "text/plain", "ok\n".into()),
+        _ => ("404 Not Found", "text/plain", "try /metrics\n".into()),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()?;
+    Ok(())
+}
+
 /// Read the request line and headers; return the path without query string.
-fn read_request_path(stream: &TcpStream) -> anyhow::Result<String> {
+fn read_request_path(stream: &mut impl Read) -> anyhow::Result<String> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -178,7 +201,7 @@ pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read, thread};
+    use std::{net::TcpStream, thread};
 
     #[test]
     fn serves_metrics_and_posts_json() {
@@ -187,7 +210,7 @@ mod tests {
         let addr = l.local_addr().unwrap().to_string();
         drop(l);
         let a = addr.clone();
-        thread::spawn(move || serve(&a, || Ok("mvmeter_up 1\n".into())));
+        thread::spawn(move || serve(&a, None, || Ok("mvmeter_up 1\n".into())));
         thread::sleep(Duration::from_millis(100));
 
         let mut s = TcpStream::connect(&addr).unwrap();
