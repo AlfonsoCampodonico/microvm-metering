@@ -60,7 +60,9 @@ still open.
      price model, `cost --by session` shows sandbox and token cost side by
      side, `mvmeter tokens` by model ([tokens.md](tokens.md)). Worked
      example: [examples/agent-session](examples/agent-session/README.md).
-   - Next: token cost in metrics and CloudEvents, an OTLP/HTTP receiver.
+   - Done: token cost in `export`/`serve` metrics (`serve` follows the span
+     files) and `mvmeter.model.usage.v1` CloudEvents.
+   - Next: an OTLP/HTTP receiver so spans don't go through a file.
    - Exit: one end-to-end example (agent session → compute + tokens → total).
 6. **M5: Snapshots** *(in progress)*. Pause, snapshot and restore events
    are in (M0).

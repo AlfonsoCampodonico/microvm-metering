@@ -103,5 +103,62 @@ mvmeter --spans spans.jsonl tokens              # by model; --by tenant|session|
 it showed before. `tokens` runs without a ledger; with one, it fills in
 tenant and task from it.
 
-Not yet: token cost in `export` / `serve` metrics and CloudEvents, and an
-OTLP receiver so spans don't go through a file.
+## Metrics and CloudEvents
+
+`--spans` also works with `export` and `serve`.
+
+**Metrics.** Three more counter families, only when `--spans` is given. They
+carry the `--labels` grouping labels plus `model`. Of the grouping labels
+only `tenant`, `session` and `task` have values on token series; `node`,
+`state` and the rest are empty.
+
+| Prometheus | OpenTelemetry | Unit | Extra labels |
+| --- | --- | --- | --- |
+| `mvmeter_token_cost_total` | `mvmeter.token.cost` | currency | `currency`, `type` (input, cache_read, cache_write, output) |
+| `mvmeter_tokens_total` | `mvmeter.token.usage` | tokens | `type`; `input` excludes cache reads and writes |
+| `mvmeter_model_calls_total` | `mvmeter.model.calls` | calls | |
+
+Sandbox plus model cost for a tenant:
+
+```promql
+sum by (tenant) (rate(mvmeter_cost_total[1h]))
+  + sum by (tenant) (rate(mvmeter_token_cost_total[1h]))
+```
+
+**`serve`** follows each span file as it grows (JSON lines only, whole lines
+only, so a half-written line waits for the next scrape). A file that shrinks
+or is replaced is read from the top. The calls of a trace are counted once
+its root span arrives, since the root span often carries the session id, or
+once no span of that trace has arrived for `--trace-idle` (default `2m`). A
+call that arrives after its trace was counted still counts. Tenant and task
+come from the ledger intervals seen so far for the session, so a call whose
+session has no interval in the ledger yet stays under `tenant=""`.
+
+**CloudEvents.** `export --format cloudevents` (or `--events-endpoint`)
+sends one event per model call after the interval events:
+
+```json
+{
+  "specversion": "1.0",
+  "type": "mvmeter.model.usage.v1",
+  "source": "mvmeter/tokens",
+  "id": "<trace_id>/<span_id>",
+  "subject": "acme",
+  "time": "2026-12-20T14:50:00.000Z",
+  "data": {
+    "identity": { "tenant": "acme", "session": "sess-agent-42", "task": "fix-issue-1187" },
+    "provider": "example-ai", "model": "example-large",
+    "tokens": { "input": 24000, "uncached_input": 2000, "cache_read": 16000, "cache_write": 6000, "output": 1200 },
+    "cost": { "currency": "USD", "priced": true, "input": 0.006, "cache_read": 0.0048,
+              "cache_write": 0.0225, "output": 0.018, "total": 0.0513 }
+  }
+}
+```
+
+`--subject` picks tenant, session or task as for intervals; `sandbox` and
+`node` give `unattributed`. With `--events-checkpoint`, intervals resume
+from the checkpoint but every token event in the span files (within
+`--since`) is sent each run, and receivers deduplicate on `source` and `id`.
+In that mode tenant and task are not filled in from the ledger.
+
+Not yet: an OTLP/HTTP receiver, so spans don't have to go through a file.

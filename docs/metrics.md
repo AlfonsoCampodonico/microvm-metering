@@ -114,6 +114,10 @@ Building aws-lc-rs needs a C compiler (and CMake on some targets).
 
 Every series also carries the grouping labels from `--labels`.
 
+With `--spans`, `mvmeter_token_cost_total`, `mvmeter_tokens_total` and
+`mvmeter_model_calls_total` are added for model calls; see
+[tokens.md](tokens.md#metrics-and-cloudevents).
+
 ## Labels and cardinality
 
 `--labels` takes a comma-separated list of `tenant`, `session`, `task`,

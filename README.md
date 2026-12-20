@@ -31,7 +31,7 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 | Metrics | `mvmeter serve` (Prometheus, incremental) and `mvmeter export` (OTLP/HTTP), both over TLS with post-quantum key exchange, optional mTLS | [metrics](docs/metrics.md) |
 | Billing export | CloudEvents (`export --format cloudevents`, `--events-endpoint`), `--events-checkpoint` sends only new intervals | [cloudevents](docs/cloudevents.md) |
 | Dashboards | Grafana board for cost, idle spend, usage and ledger lag | [dashboards](dashboards/README.md) |
-| Tokens | `--spans` reads OpenTelemetry GenAI spans (OTLP/JSON), prices tokens per model, and joins them to sessions: `cost --by session` shows sandbox and token cost side by side; `mvmeter tokens` by model. Spans come from a file for now, and token cost is not yet in the metrics or CloudEvents | [tokens](docs/tokens.md), [example](docs/examples/agent-session/README.md) |
+| Tokens | `--spans` reads OpenTelemetry GenAI spans (OTLP/JSON), prices tokens per model, and joins them to sessions: `cost --by session` shows sandbox and token cost side by side; `mvmeter tokens` by model; token metrics in `export`/`serve` and token CloudEvents. Spans come from a file for now | [tokens](docs/tokens.md), [example](docs/examples/agent-session/README.md) |
 | Fleet | `mvmeter fleet pull \| cost \| reconcile \| nodes`: pulls every node's ledger from `serve` over HTTPS with a `seq` cursor, allocates VMM overhead, warm pools and idle capacity by policy, and reconciles against the cloud bill | [fleet](docs/fleet.md) |
 | Kubernetes | Helm chart (agent DaemonSet, exporter, ServiceMonitor, optional dashboard ConfigMap), container image, kind e2e in CI | [kubernetes](docs/kubernetes.md) |
 

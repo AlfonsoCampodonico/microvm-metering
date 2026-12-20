@@ -207,6 +207,11 @@ meters:
 `subject` becomes OpenMeter's subject (the customer), so choose `--subject`
 to match how customers are keyed there.
 
+## Model token events
+
+With `--spans`, one `mvmeter.model.usage.v1` event per model call follows
+the interval events. Schema in [tokens.md](tokens.md#metrics-and-cloudevents).
+
 ## Caveats
 
 - **Meter quantities, not `cost`, if you price elsewhere.** `cost` is
