@@ -71,6 +71,20 @@ exporter:
   priceModel: {}
   # Or name an existing ConfigMap with a price-model.json key.
   existingPriceModelConfigMap: ""
+  # Cloud instance ID on /v1/node, to match bill lines. Read from the DMI
+  # asset tag on AWS Nitro when empty.
+  instanceId: ""
+  # HTTPS for /metrics and the fleet API. The Secret holds tls.crt, tls.key
+  # and ca.crt (cert-manager's layout); ca.crt verifies client certs.
+  tls:
+    enabled: false
+    secretName: ""
+    requireClientCert: true
+  # /v1/node and /v1/intervals for the fleet aggregator (docs/fleet.md).
+  # Intervals carry tenant and session IDs, so this needs tls.enabled with
+  # requireClientCert. Off: the exporter runs with --no-fleet-api.
+  fleetApi:
+    enabled: false
   # Same uid as the agent: SQLite readers write the -shm file the agent
   # created. No capabilities, read-only root filesystem.
   securityContext:
@@ -86,6 +100,26 @@ exporter:
 # Host network shows the host's /sys/class/net (taps in the host namespace)
 # and puts /metrics on <node IP>:<exporter.port>.
 hostNetwork: true
+
+# Fleet aggregator: one Deployment running `mvmeter fleet pull` against every
+# node's exporter through the headless Service, storing fleet.db on a PVC.
+# Needs exporter.fleetApi.enabled. Targets resolve to pod IPs (node IPs with
+# hostNetwork), so the exporters' serving certificates need those IP SANs.
+fleet:
+  enabled: false
+  every: 30
+  # Secret with tls.crt/tls.key (client cert) and ca.crt (trusts the
+  # exporters' serving certs).
+  clientCertSecretName: ""
+  extraArgs: []
+  persistence:
+    size: 10Gi
+    storageClassName: ""
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 512Mi}
+  nodeSelector: {}
+  tolerations: []
 
 rbac:
   # ClusterRole for the kata runtime: list/watch pods, get runtimeclasses.
@@ -108,6 +142,9 @@ service:
 
 serviceMonitor:
   enabled: false
+  # With exporter.tls: scheme https and a tlsConfig with a client cert.
+  scheme: http
+  tlsConfig: {}
   interval: 30s
   scrapeTimeout: 10s
   labels: {}

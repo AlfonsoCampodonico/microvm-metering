@@ -25,7 +25,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 on_node() { docker exec "$NODE" "$@"; }
 agent() { kubectl -n "$NS" exec "pod/$(pod)" -c agent -- "$@"; }
 pod() {
-  kubectl -n "$NS" get pod -l "app.kubernetes.io/instance=$RELEASE" \
+  kubectl -n "$NS" get pod -l "app.kubernetes.io/instance=$RELEASE,app.kubernetes.io/component=agent" \
     --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}'
 }
 metrics() {
@@ -47,7 +47,7 @@ dump() {
   log "diagnostics"
   kubectl -n "$NS" get pods -o wide || true
   kubectl -n "$NS" describe pods || true
-  kubectl -n "$NS" logs -l "app.kubernetes.io/instance=$RELEASE" --all-containers --tail=200 || true
+  kubectl -n "$NS" logs -l "app.kubernetes.io/instance=$RELEASE,app.kubernetes.io/component=agent" --all-containers --tail=200 || true
   on_node ls -l /var/lib/mvmeter || true
 }
 cleanup() {

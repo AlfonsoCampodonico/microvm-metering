@@ -16,6 +16,13 @@
 {{- end }}
 {{- end }}
 {{- $prices := include "mvmeter.priceModelConfigMap" . }}
+{{- $tls := .Values.exporter.tls }}
+{{- if and $tls.enabled (not $tls.secretName) }}
+{{- fail "exporter.tls.enabled needs exporter.tls.secretName" }}
+{{- end }}
+{{- if and .Values.exporter.fleetApi.enabled (not (and $tls.enabled $tls.requireClientCert)) }}
+{{- fail "exporter.fleetApi.enabled serves tenant and session IDs: it needs exporter.tls.enabled with requireClientCert" }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -27,12 +34,14 @@ spec:
   selector:
     matchLabels:
       {{- include "mvmeter.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: agent
   updateStrategy:
     {{- toYaml .Values.updateStrategy | nindent 4 }}
   template:
     metadata:
       labels:
         {{- include "mvmeter.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: agent
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -156,21 +165,51 @@ spec:
           args:
             - --ledger={{ include "mvmeter.ledger" . }}
             {{- if $prices }}
-            - --rates=/etc/mvmeter/price-model.json
+            - --rates=/etc/mvmeter/prices/price-model.json
             {{- end }}
             - serve
             - --listen=0.0.0.0:{{ .Values.exporter.port }}
             - --labels={{ .Values.exporter.labels }}
+            {{- if $tls.enabled }}
+            - --tls-cert=/etc/mvmeter/tls/tls.crt
+            - --tls-key=/etc/mvmeter/tls/tls.key
+            {{- if $tls.requireClientCert }}
+            - --tls-client-ca=/etc/mvmeter/tls/ca.crt
+            {{- end }}
+            {{- end }}
+            {{- if not .Values.exporter.fleetApi.enabled }}
+            - --no-fleet-api
+            {{- end }}
+          env:
+            # /v1/node reports it; must match the agent's --node.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- with .Values.exporter.instanceId }}
+            - name: MVMETER_INSTANCE_ID
+              value: {{ . | quote }}
+            {{- end }}
           ports:
             - name: metrics
               containerPort: {{ .Values.exporter.port }}
               protocol: TCP
+          {{- if $tls.enabled }}
+          # kubelet has no client certificate.
+          readinessProbe:
+            tcpSocket: {port: metrics}
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: {port: metrics}
+            periodSeconds: 30
+          {{- else }}
           readinessProbe:
             httpGet: {path: /healthz, port: metrics}
             periodSeconds: 10
           livenessProbe:
             httpGet: {path: /healthz, port: metrics}
             periodSeconds: 30
+          {{- end }}
           securityContext:
             {{- toYaml .Values.exporter.securityContext | nindent 12 }}
           resources:
@@ -180,7 +219,12 @@ spec:
               mountPath: {{ .Values.agent.dataDir }}
             {{- if $prices }}
             - name: prices
-              mountPath: /etc/mvmeter
+              mountPath: /etc/mvmeter/prices
+              readOnly: true
+            {{- end }}
+            {{- if $tls.enabled }}
+            - name: tls
+              mountPath: /etc/mvmeter/tls
               readOnly: true
             {{- end }}
         {{- end }}
@@ -222,6 +266,11 @@ spec:
         - name: prices
           configMap:
             name: {{ $prices }}
+        {{- end }}
+        {{- if $tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ $tls.secretName }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

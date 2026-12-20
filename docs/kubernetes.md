@@ -73,6 +73,39 @@ Each node reports only its own ledger, so sum across instances in queries:
 sum by (tenant) (increase(mvmeter_cost_total[1d]))
 ```
 
+## TLS and the fleet aggregator
+
+The exporter starts with `--no-fleet-api` unless `exporter.fleetApi.enabled`
+is set, because `/v1/intervals` returns tenant and session IDs. Turning it on
+requires `exporter.tls.enabled` with a client CA:
+
+```yaml
+exporter:
+  tls:
+    enabled: true
+    secretName: mvmeter-node-tls      # tls.crt, tls.key, ca.crt
+    requireClientCert: true
+  fleetApi:
+    enabled: true
+fleet:
+  enabled: true
+  clientCertSecretName: mvmeter-fleet-client   # tls.crt, tls.key, ca.crt
+serviceMonitor:
+  scheme: https
+  tlsConfig: {}   # ca + client cert for Prometheus
+```
+
+`fleet.enabled` adds a single-replica Deployment running `mvmeter fleet
+pull --targets-dns https://<release>.<namespace>.svc:<port>` with `fleet.db`
+on a PVC (see [fleet.md](fleet.md)). The headless Service resolves to pod
+IPs, which are node IPs with `hostNetwork`, so the exporters' serving
+certificates must carry those IPs as SANs. With TLS on, the probes switch to
+TCP checks since kubelet has no client certificate.
+
+The exporter sets `NODE_NAME` from `spec.nodeName` so `/v1/node` matches the
+agent, and `exporter.instanceId` sets `MVMETER_INSTANCE_ID` where the DMI asset
+tag (AWS Nitro) isn't available.
+
 ## Grafana
 
 `grafana.dashboard.enabled=true` ships `dashboards/mvmeter-cost.json` as a

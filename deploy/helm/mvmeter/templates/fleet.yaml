@@ -1,0 +1,102 @@
+{{- if .Values.fleet.enabled }}
+{{- if not .Values.exporter.fleetApi.enabled }}
+{{- fail "fleet.enabled needs exporter.fleetApi.enabled" }}
+{{- end }}
+{{- if not .Values.fleet.clientCertSecretName }}
+{{- fail "fleet.enabled needs fleet.clientCertSecretName" }}
+{{- end }}
+{{- $name := printf "%s-fleet" (include "mvmeter.fullname" .) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.fleet.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.fleet.persistence.size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mvmeter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fleet
+spec:
+  # One writer for fleet.db.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "mvmeter.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: fleet
+  template:
+    metadata:
+      labels:
+        {{- include "mvmeter.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: fleet
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: fleet
+          image: {{ include "mvmeter.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/mvmeter]
+          args:
+            - fleet
+            - --store=/var/lib/mvmeter/fleet.db
+            - pull
+            - --targets-dns=https://{{ include "mvmeter.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.exporter.port }}
+            - --ca-cert=/etc/mvmeter/tls/ca.crt
+            - --client-cert=/etc/mvmeter/tls/tls.crt
+            - --client-key=/etc/mvmeter/tls/tls.key
+            - --every={{ .Values.fleet.every }}
+            {{- range .Values.fleet.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            {{- toYaml .Values.fleet.resources | nindent 12 }}
+          volumeMounts:
+            - name: store
+              mountPath: /var/lib/mvmeter
+            - name: tls
+              mountPath: /etc/mvmeter/tls
+              readOnly: true
+      volumes:
+        - name: store
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.fleet.clientCertSecretName }}
+      {{- with .Values.fleet.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.fleet.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

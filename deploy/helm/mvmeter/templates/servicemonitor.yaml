@@ -21,6 +21,11 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
+      scheme: {{ .Values.serviceMonitor.scheme }}
+      {{- with .Values.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       interval: {{ .Values.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
       # Series already carry node/tenant labels from the ledger; keep them.
