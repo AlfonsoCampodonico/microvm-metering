@@ -1,6 +1,9 @@
-use std::{collections::BTreeMap, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashMap},
+    str::FromStr,
+};
 
-use mvmeter_core::{CostRecord, SandboxState, UsageInterval};
+use mvmeter_core::{CostRecord, PriceModel, SandboxState, UsageInterval};
 
 /// A field that becomes a metric label.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,6 +115,35 @@ pub struct Point {
     pub cost_idle_compute: f64,
 }
 
+impl Point {
+    /// Add one priced interval.
+    fn add(&mut self, i: &UsageInterval, c: &CostRecord) {
+        let secs = i.duration_secs();
+        let r = &i.resources;
+        self.intervals += 1;
+        self.wall_secs += secs;
+        if i.state == SandboxState::Running {
+            self.cpu_alloc_secs += r.vcpu_alloc as f64 * secs;
+        }
+        self.cpu_used_secs += r.cpu_usage_usec as f64 / 1e6;
+        if i.state != SandboxState::Snapshotted {
+            self.mem_alloc_gib_secs += r.mem_alloc_bytes as f64 / (1u64 << 30) as f64 * secs;
+        }
+        self.net_tx_bytes += r.net_tx_bytes;
+        self.net_rx_bytes += r.net_rx_bytes;
+        self.add_cost(c, 1.0);
+    }
+
+    /// Add `sign` times a cost (only the cost counters).
+    fn add_cost(&mut self, c: &CostRecord, sign: f64) {
+        self.cost_compute += sign * c.compute;
+        self.cost_memory += sign * c.memory;
+        self.cost_storage += sign * c.storage;
+        self.cost_egress += sign * c.egress;
+        self.cost_idle_compute += sign * c.idle_compute;
+    }
+}
+
 /// Everything an exporter needs: grouped totals plus ledger time bounds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
@@ -143,27 +175,116 @@ pub fn aggregate(
     };
     for (i, c) in intervals.iter().zip(costs) {
         let key = dims.iter().map(|d| d.value(i)).collect();
-        let p = snap.points.entry(key).or_default();
-        let secs = i.duration_secs();
-        let r = &i.resources;
-        p.intervals += 1;
-        p.wall_secs += secs;
-        if i.state == SandboxState::Running {
-            p.cpu_alloc_secs += r.vcpu_alloc as f64 * secs;
-        }
-        p.cpu_used_secs += r.cpu_usage_usec as f64 / 1e6;
-        if i.state != SandboxState::Snapshotted {
-            p.mem_alloc_gib_secs += r.mem_alloc_bytes as f64 / (1u64 << 30) as f64 * secs;
-        }
-        p.net_tx_bytes += r.net_tx_bytes;
-        p.net_rx_bytes += r.net_rx_bytes;
-        p.cost_compute += c.compute;
-        p.cost_memory += c.memory;
-        p.cost_storage += c.storage;
-        p.cost_egress += c.egress;
-        p.cost_idle_compute += c.idle_compute;
+        snap.points.entry(key).or_default().add(i, c);
     }
     snap
+}
+
+/// Keeps a [`Snapshot`] up to date as intervals arrive, so a long-running
+/// exporter prices each interval once instead of re-reading the whole
+/// ledger per scrape.
+///
+/// Matches [`aggregate`] over [`PriceModel::price_all`] for the same
+/// intervals in any order, including `minimum_secs`: when an interval turns
+/// out to start before the one that got its sandbox's minimum, the minimum
+/// moves to it. Memory is one small entry per sandbox seen plus one
+/// [`Point`] per label set.
+pub struct Accumulator<'a> {
+    model: &'a PriceModel,
+    dims: Vec<Dimension>,
+    snap: Snapshot,
+    first: HashMap<String, FirstInterval>,
+}
+
+/// The interval carrying a sandbox's `minimum_secs` surcharge.
+struct FirstInterval {
+    start_ms: u64,
+    key: Vec<String>,
+    /// price(first = true) minus price(first = false).
+    surcharge: CostRecord,
+}
+
+impl<'a> Accumulator<'a> {
+    pub fn new(model: &'a PriceModel, dims: &[Dimension]) -> Self {
+        let mut a = Self {
+            model,
+            dims: dims.to_vec(),
+            snap: Snapshot::default(),
+            first: HashMap::new(),
+        };
+        a.reset();
+        a
+    }
+
+    /// Forget everything (the ledger was replaced).
+    pub fn reset(&mut self) {
+        self.snap = Snapshot {
+            currency: self.model.currency.clone(),
+            label_names: self.dims.iter().map(Dimension::name).collect(),
+            ..Default::default()
+        };
+        self.first.clear();
+    }
+
+    pub fn add(&mut self, intervals: &[UsageInterval]) {
+        for i in intervals {
+            self.add_one(i);
+        }
+    }
+
+    fn add_one(&mut self, i: &UsageInterval) {
+        let s = &mut self.snap;
+        let empty = s.points.is_empty();
+        s.first_start_ms = if empty {
+            i.start_ms
+        } else {
+            s.first_start_ms.min(i.start_ms)
+        };
+        s.last_end_ms = if empty {
+            i.end_ms
+        } else {
+            s.last_end_ms.max(i.end_ms)
+        };
+
+        let key: Vec<String> = self.dims.iter().map(|d| d.value(i)).collect();
+        let base = self.model.price(i, false);
+        s.points.entry(key.clone()).or_default().add(i, &base);
+
+        let earlier = self
+            .first
+            .get(&i.sandbox_id)
+            .is_none_or(|f| i.start_ms < f.start_ms);
+        if !earlier {
+            return;
+        }
+        let mut surcharge = self.model.price(i, true);
+        surcharge.compute -= base.compute;
+        surcharge.memory -= base.memory;
+        surcharge.storage -= base.storage;
+        surcharge.egress -= base.egress;
+        surcharge.idle_compute -= base.idle_compute;
+        if let Some(old) = self.first.get(&i.sandbox_id) {
+            if let Some(p) = s.points.get_mut(&old.key) {
+                p.add_cost(&old.surcharge, -1.0);
+            }
+        }
+        s.points
+            .entry(key.clone())
+            .or_default()
+            .add_cost(&surcharge, 1.0);
+        self.first.insert(
+            i.sandbox_id.clone(),
+            FirstInterval {
+                start_ms: i.start_ms,
+                key,
+                surcharge,
+            },
+        );
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snap
+    }
 }
 
 #[cfg(test)]
@@ -238,5 +359,52 @@ pub(crate) mod tests {
             "label_team_name"
         );
         assert!(Dimension::parse_list("bogus").is_err());
+    }
+
+    #[test]
+    fn accumulator_matches_batch_aggregate_in_any_order() {
+        let (mut is, _) = sample();
+        let mut model = PriceModel::from(RateCard {
+            node_type: "t".into(),
+            vcpu_second: 1.0,
+            gib_second: 0.0,
+            gb_month_stored: 0.0,
+            gb_egress: 0.0,
+        });
+        model.billing.minimum_secs = 60;
+        let dims = [Dimension::Tenant, Dimension::State];
+        // Feed b, then a's paused interval, then a's earlier running one,
+        // which must take over a's minimum.
+        is.reverse();
+        let mut acc = Accumulator::new(&model, &dims);
+        for i in &is {
+            acc.add(std::slice::from_ref(i));
+        }
+        let want = aggregate(&is, &model.price_all(&is), &dims, &model.currency);
+        let got = acc.snapshot();
+        assert_eq!(got.label_names, want.label_names);
+        assert_eq!(
+            (got.first_start_ms, got.last_end_ms),
+            (want.first_start_ms, want.last_end_ms)
+        );
+        assert_eq!(got.points.len(), want.points.len());
+        for (k, w) in &want.points {
+            let g = &got.points[k];
+            assert_eq!(g.intervals, w.intervals, "{k:?}");
+            assert!(
+                (g.cost_compute - w.cost_compute).abs() < 1e-9,
+                "{k:?}: {g:?} vs {w:?}"
+            );
+            assert!(
+                (g.cost_idle_compute - w.cost_idle_compute).abs() < 1e-9,
+                "{k:?}"
+            );
+            assert!((g.wall_secs - w.wall_secs).abs() < 1e-9, "{k:?}");
+        }
+        // The paused interval came first but a's running one is earlier.
+        let paused = &got.points[&vec!["acme".to_string(), "paused".to_string()]];
+        assert!(paused.cost_compute.abs() < 1e-9);
+        let running = &got.points[&vec!["acme".to_string(), "running".to_string()]];
+        assert!((running.cost_compute - 120.0).abs() < 1e-9, "{running:?}");
     }
 }
