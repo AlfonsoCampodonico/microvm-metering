@@ -1,3 +1,4 @@
 /target
 *.jsonl
 !examples/*.jsonl
+!docs/examples/**/*.jsonl
