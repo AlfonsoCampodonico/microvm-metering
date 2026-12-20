@@ -1,5 +1,5 @@
-//! A dependency-free HTTP/1.1 `/metrics` endpoint, and an OTLP/HTTP push
-//! client over http or https.
+//! A dependency-free HTTP/1.1 `/metrics` endpoint, and a JSON push client
+//! (OTLP/HTTP, CloudEvents) over http or https.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -86,7 +86,7 @@ fn read_request_path(stream: &mut impl Read) -> anyhow::Result<String> {
     Ok(path.split('?').next().unwrap_or("/").to_string())
 }
 
-/// Where and how to push OTLP/HTTP JSON.
+/// Where and how to push (OTLP/HTTP JSON or CloudEvents).
 #[derive(Debug, Default, Clone)]
 pub struct PushOptions {
     /// `http://` or `https://` URL, usually ending in `/v1/metrics`.
@@ -138,9 +138,14 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// POST `body` as JSON. Returns the status code; errors on anything other
-/// than 2xx. Honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`.
+/// POST `body` as `application/json`; see [`post`].
 pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
+    post(opts, "application/json", body)
+}
+
+/// POST `body` with the given content type. Returns the status code; errors
+/// on anything other than 2xx. Honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`.
+pub fn post(opts: &PushOptions, content_type: &str, body: &str) -> anyhow::Result<u16> {
     use ureq::tls::{parse_pem, ClientCert, PemItem, RootCerts, TlsConfig};
 
     let url = &opts.endpoint;
@@ -187,7 +192,7 @@ pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
         .http_status_as_error(false)
         .build()
         .into();
-    let mut req = agent.post(url).header("Content-Type", "application/json");
+    let mut req = agent.post(url).header("Content-Type", content_type);
     for (k, v) in &opts.headers {
         req = req.header(k, v);
     }
@@ -197,7 +202,7 @@ pub fn post_json(opts: &PushOptions, body: &str) -> anyhow::Result<u16> {
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let text = resp.body_mut().read_to_string().unwrap_or_default();
-        bail!("collector answered {status}: {}", text.trim());
+        bail!("{url} answered {status}: {}", text.trim());
     }
     Ok(status)
 }

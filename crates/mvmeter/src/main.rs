@@ -11,12 +11,14 @@ use std::{
 };
 
 use anyhow::{bail, Context};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{
+    parser::ValueSource, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use mvmeter_core::{
     whatif::{self, Policy},
     CostRecord, PriceModel, Rollup, UsageInterval,
 };
-use mvmeter_export::{aggregate, otlp, prometheus, Accumulator, Dimension};
+use mvmeter_export::{aggregate, cloudevents, otlp, prometheus, Accumulator, Dimension};
 use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
 
 #[derive(Parser)]
@@ -64,7 +66,8 @@ enum Cmd {
     /// One priced line per interval.
     Intervals,
     /// Print metrics once (Prometheus text or OTLP JSON), or push OTLP to a
-    /// collector with --endpoint.
+    /// collector with --endpoint. With --format cloudevents, print one
+    /// CloudEvent per interval, or push them with --events-endpoint.
     Export {
         #[arg(long, value_enum, default_value_t = Format::Prometheus)]
         format: Format,
@@ -79,6 +82,8 @@ enum Cmd {
         /// service.name resource attribute for OTLP.
         #[arg(long, default_value = "mvmeter")]
         service_name: String,
+        #[command(flatten)]
+        events: EventArgs,
     },
     /// Copy a JSON-lines ledger into the SQLite ledger given by --ledger.
     /// Intervals already there are skipped, so it is safe to re-run.
@@ -139,6 +144,35 @@ struct PushArgs {
     timeout_secs: u64,
 }
 
+/// CloudEvents export: one event per interval (see docs/cloudevents.md).
+#[derive(clap::Args)]
+struct EventArgs {
+    /// URL to POST CloudEvents to, e.g. an OpenMeter
+    /// https://openmeter.example/api/v1/events. Implies --format cloudevents.
+    /// The TLS flags (--ca-cert, --client-cert, --client-key,
+    /// --require-post-quantum, --timeout-secs) apply when given as flags; the
+    /// OTEL_EXPORTER_OTLP_* variables do not.
+    #[arg(long, env = "MVMETER_EVENTS_ENDPOINT")]
+    events_endpoint: Option<String>,
+    /// Request headers for the CloudEvents push, as key=value,key2=value2
+    /// (values may be percent-encoded), e.g. authorization=Bearer%20<token>.
+    #[arg(long, env = "MVMETER_EVENTS_HEADERS", hide_env_values = true)]
+    events_headers: Option<String>,
+    /// Identity field used as the event subject (the billable entity).
+    /// Intervals without one get the subject "unattributed".
+    #[arg(long, value_enum, default_value_t = By::Tenant)]
+    subject: By,
+    /// Prefix of the event source; the node name is appended
+    /// (mvmeter/<node>). Keep it stable: receivers deduplicate on source
+    /// and id.
+    #[arg(long, default_value = "mvmeter")]
+    source: String,
+    /// Events per POST, sent as application/cloudevents-batch+json. 1 sends
+    /// each event alone as application/cloudevents+json.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
+    batch_size: u64,
+}
+
 #[derive(clap::Args)]
 struct Dims {
     /// Metric labels, comma-separated: tenant, session, task, sandbox, node,
@@ -160,6 +194,8 @@ fn parse_dims(s: &str) -> Result<DimList, String> {
 enum Format {
     Prometheus,
     OtlpJson,
+    /// One CloudEvent (JSON structured mode) per interval, one per line.
+    Cloudevents,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -173,6 +209,10 @@ enum By {
 
 impl By {
     fn key(self, i: &UsageInterval) -> String {
+        self.value(i).unwrap_or_else(|| "(unattributed)".into())
+    }
+
+    fn value(self, i: &UsageInterval) -> Option<String> {
         let id = &i.identity;
         match self {
             By::Tenant => id.tenant.clone(),
@@ -181,12 +221,12 @@ impl By {
             By::Sandbox => Some(i.sandbox_id.clone()),
             By::Node => Some(i.node.clone()),
         }
-        .unwrap_or_else(|| "(unattributed)".into())
     }
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     let model = match &cli.rates {
         Some(p) => load_model(p)?,
         None => PriceModel::default(),
@@ -257,7 +297,14 @@ fn main() -> anyhow::Result<()> {
             endpoint,
             push,
             service_name,
+            events,
         } => {
+            if events.events_endpoint.is_some() || matches!(format, Format::Cloudevents) {
+                let sub = matches
+                    .subcommand_matches("export")
+                    .expect("export matches");
+                return export_events(&intervals, &costs, &model.currency, events, push, sub);
+            }
             let snap = aggregate(&intervals, &costs, &dims.dims.0, &model.currency);
             match (format, endpoint) {
                 (_, Some(url)) => {
@@ -283,6 +330,7 @@ fn main() -> anyhow::Result<()> {
                 (Format::OtlpJson, None) => {
                     println!("{}", otlp::request(&snap, now_ms(), service_name))
                 }
+                (Format::Cloudevents, None) => unreachable!(),
             }
         }
         Cmd::Intervals => {
@@ -465,6 +513,78 @@ fn print_what_if(by: By, intervals: &[UsageInterval], costs: &[CostRecord], poli
         "Low: only runs under {}% CPU count as idle. High: each run's idle time came in one stretch.",
         policy.idle_below * 100.0
     );
+}
+
+/// Print CloudEvents as JSON lines, or push them in batches.
+fn export_events(
+    intervals: &[UsageInterval],
+    costs: &[CostRecord],
+    currency: &str,
+    args: &EventArgs,
+    push: &PushArgs,
+    m: &ArgMatches,
+) -> anyhow::Result<()> {
+    if m.value_source("endpoint") == Some(ValueSource::CommandLine) {
+        bail!("--endpoint pushes OTLP metrics; use --events-endpoint for CloudEvents");
+    }
+    let subject = |i: &UsageInterval| args.subject.value(i);
+    let opts = cloudevents::Options {
+        source: &args.source,
+        currency,
+        subject: &subject,
+    };
+    let events = cloudevents::events(intervals, costs, &opts);
+    let Some(url) = &args.events_endpoint else {
+        // JSON lines; stop quietly if the reader (e.g. `head`) goes away.
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        let written = events
+            .iter()
+            .try_for_each(|e| writeln!(out, "{e}"))
+            .and_then(|()| out.flush());
+        return match written {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        };
+    };
+    // Credentials meant for the OTLP collector must not reach another
+    // host, so the shared TLS options count only when given as flags.
+    let flag = |id: &str| m.value_source(id) == Some(ValueSource::CommandLine);
+    let opts = http::PushOptions {
+        endpoint: url.clone(),
+        headers: match &args.events_headers {
+            Some(h) => http::parse_headers(h)?,
+            None => vec![],
+        },
+        ca_cert: push.ca_cert.clone().filter(|_| flag("ca_cert")),
+        client_cert: push
+            .client_cert
+            .clone()
+            .zip(push.client_key.clone())
+            .filter(|_| flag("client_cert") && flag("client_key")),
+        timeout: std::time::Duration::from_secs(push.timeout_secs),
+        pq_only: push.require_post_quantum,
+    };
+    let size = args.batch_size as usize;
+    let mut sent = 0;
+    for chunk in events.chunks(size) {
+        let result = if size == 1 {
+            http::post(&opts, cloudevents::CONTENT_TYPE, &chunk[0].to_string())
+        } else {
+            let body = serde_json::Value::Array(chunk.to_vec()).to_string();
+            http::post(&opts, cloudevents::BATCH_CONTENT_TYPE, &body)
+        };
+        result.with_context(|| {
+            format!(
+                "pushed {sent} of {} events before this failed; re-running is safe, \
+                 receivers deduplicate on source and id",
+                events.len()
+            )
+        })?;
+        sent += chunk.len();
+    }
+    eprintln!("mvmeter: pushed {sent} events to {url}");
+    Ok(())
 }
 
 fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
