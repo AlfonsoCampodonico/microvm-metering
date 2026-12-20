@@ -255,6 +255,7 @@ dependencies = [
  "anyhow",
  "clap",
  "mvmeter-core",
+ "mvmeter-export",
  "serde_json",
 ]
 
@@ -276,6 +277,14 @@ name = "mvmeter-core"
 version = "0.0.1"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mvmeter-export"
+version = "0.0.1"
+dependencies = [
+ "mvmeter-core",
  "serde_json",
 ]
 
