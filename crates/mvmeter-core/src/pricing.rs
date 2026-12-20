@@ -1,0 +1,349 @@
+//! Price model: which rate card applies to an interval, how billable time is
+//! rounded, and which discounts or markups apply to whom.
+//!
+//! A price model file is a superset of a plain [`RateCard`] file, so an
+//! existing rate card keeps working unchanged:
+//!
+//! ```json
+//! {
+//!   "currency": "USD",
+//!   "default": { "node_type": "m7i.2xlarge", "vcpu_second": 0.0000116, ... },
+//!   "rate_cards": [ { "node_type": "c7g.4xlarge", "vcpu_second": 0.0000082, ... } ],
+//!   "nodes": { "node-2": "c7g.4xlarge" },
+//!   "billing": { "granularity_secs": 1, "minimum_secs": 60 },
+//!   "adjustments": [
+//!     { "name": "acme-commit", "match": { "tenant": "acme" }, "multiplier": 0.8 }
+//!   ]
+//! }
+//! ```
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{CostRecord, RateCard, UsageInterval};
+
+/// How billable time is derived from wall-clock time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BillingRules {
+    /// Round each interval's duration up to a multiple of this many seconds.
+    /// `0` (the default) bills exact milliseconds.
+    #[serde(default)]
+    pub granularity_secs: u64,
+    /// Bill at least this many seconds per sandbox. Applied to an interval
+    /// only when it is the sandbox's first one (see [`PriceModel::price`]).
+    #[serde(default)]
+    pub minimum_secs: u64,
+}
+
+impl BillingRules {
+    /// Billable seconds for an interval of `secs` wall-clock seconds.
+    pub fn billable_secs(&self, secs: f64, first_interval: bool) -> f64 {
+        let mut s = secs.max(0.0);
+        if self.granularity_secs > 0 {
+            let g = self.granularity_secs as f64;
+            s = (s / g).ceil() * g;
+        }
+        if first_interval {
+            s = s.max(self.minimum_secs as f64);
+        }
+        s
+    }
+}
+
+/// Which intervals an [`Adjustment`] applies to. Every field that is set must
+/// match; an empty selector matches everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Selector {
+    pub fn matches(&self, i: &UsageInterval) -> bool {
+        fn eq(want: &Option<String>, got: Option<&str>) -> bool {
+            match want {
+                None => true,
+                Some(w) => Some(w.as_str()) == got,
+            }
+        }
+        eq(&self.tenant, i.identity.tenant.as_deref())
+            && eq(&self.node, Some(&i.node))
+            && eq(&self.runtime, Some(&i.runtime))
+            && self
+                .labels
+                .iter()
+                .all(|(k, v)| i.identity.labels.get(k) == Some(v))
+    }
+}
+
+/// A discount or markup: every cost component of a matching interval is
+/// multiplied by `multiplier`. Multiple matching adjustments compound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Adjustment {
+    pub name: String,
+    #[serde(default, rename = "match")]
+    pub selector: Selector,
+    pub multiplier: f64,
+}
+
+/// Full pricing configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceModel {
+    /// ISO 4217 code, used as a label on exported metrics.
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    /// Rate card for nodes not listed in `nodes`.
+    pub default: RateCard,
+    /// Extra rate cards, referenced by `node_type` from `nodes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rate_cards: Vec<RateCard>,
+    /// Node name to node type.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nodes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub billing: BillingRules,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjustments: Vec<Adjustment>,
+}
+
+fn default_currency() -> String {
+    "USD".into()
+}
+
+impl Default for PriceModel {
+    fn default() -> Self {
+        PriceModel::from(RateCard::default())
+    }
+}
+
+impl From<RateCard> for PriceModel {
+    fn from(card: RateCard) -> Self {
+        PriceModel {
+            currency: default_currency(),
+            default: card,
+            rate_cards: vec![],
+            nodes: BTreeMap::new(),
+            billing: BillingRules::default(),
+            adjustments: vec![],
+        }
+    }
+}
+
+/// Either file shape: a full price model or a bare rate card.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnyPricing {
+    Model(PriceModel),
+    Card(RateCard),
+}
+
+impl PriceModel {
+    /// Parse a price model, accepting a bare rate card too.
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        Ok(match serde_json::from_str::<AnyPricing>(s)? {
+            AnyPricing::Model(m) => m,
+            AnyPricing::Card(c) => c.into(),
+        })
+    }
+
+    /// Check that every node maps to a known rate card and multipliers are
+    /// sane. Returns a list of problems; empty means valid.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        for (node, ty) in &self.nodes {
+            if self.card_by_type(ty).is_none() {
+                errs.push(format!("node {node:?} maps to unknown node_type {ty:?}"));
+            }
+        }
+        for a in &self.adjustments {
+            if !a.multiplier.is_finite() || a.multiplier < 0.0 {
+                errs.push(format!(
+                    "adjustment {:?} has invalid multiplier {}",
+                    a.name, a.multiplier
+                ));
+            }
+        }
+        errs
+    }
+
+    fn card_by_type(&self, ty: &str) -> Option<&RateCard> {
+        std::iter::once(&self.default)
+            .chain(&self.rate_cards)
+            .find(|c| c.node_type == ty)
+    }
+
+    /// The rate card that applies to intervals on `node`.
+    pub fn card_for(&self, node: &str) -> &RateCard {
+        self.nodes
+            .get(node)
+            .and_then(|ty| self.card_by_type(ty))
+            .unwrap_or(&self.default)
+    }
+
+    /// Product of all matching adjustment multipliers.
+    pub fn multiplier(&self, i: &UsageInterval) -> f64 {
+        self.adjustments
+            .iter()
+            .filter(|a| a.selector.matches(i))
+            .map(|a| a.multiplier)
+            .product()
+    }
+
+    /// Price one interval. `first_interval` says whether this is the first
+    /// interval seen for its sandbox, which is where `minimum_secs` applies.
+    pub fn price(&self, i: &UsageInterval, first_interval: bool) -> CostRecord {
+        let secs = self
+            .billing
+            .billable_secs(i.duration_secs(), first_interval);
+        let mut c = CostRecord::price_secs(i, self.card_for(&i.node), secs);
+        let m = self.multiplier(i);
+        if m != 1.0 {
+            c.scale(m);
+        }
+        c
+    }
+
+    /// Price a batch of intervals, applying `minimum_secs` to the earliest
+    /// interval of each sandbox. Output order matches input order.
+    pub fn price_all(&self, intervals: &[UsageInterval]) -> Vec<CostRecord> {
+        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+        for (n, i) in intervals.iter().enumerate() {
+            first
+                .entry(&i.sandbox_id)
+                .and_modify(|f| {
+                    if i.start_ms < intervals[*f].start_ms {
+                        *f = n;
+                    }
+                })
+                .or_insert(n);
+        }
+        intervals
+            .iter()
+            .enumerate()
+            .map(|(n, i)| self.price(i, first.get(i.sandbox_id.as_str()) == Some(&n)))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Identity, Resources, SandboxState};
+
+    fn card(ty: &str, vcpu_second: f64) -> RateCard {
+        RateCard {
+            node_type: ty.into(),
+            vcpu_second,
+            gib_second: 0.0,
+            gb_month_stored: 0.0,
+            gb_egress: 0.0,
+        }
+    }
+
+    fn interval(id: &str, node: &str, tenant: &str, start_ms: u64, end_ms: u64) -> UsageInterval {
+        UsageInterval {
+            interval_id: format!("{id}-{start_ms}"),
+            sandbox_id: id.into(),
+            node: node.into(),
+            runtime: "firecracker".into(),
+            state: SandboxState::Running,
+            start_ms,
+            end_ms,
+            identity: Identity {
+                tenant: Some(tenant.into()),
+                ..Default::default()
+            },
+            resources: Resources {
+                vcpu_alloc: 1,
+                ..Default::default()
+            },
+            flags: vec![],
+        }
+    }
+
+    #[test]
+    fn bare_rate_card_still_parses() {
+        let m = PriceModel::from_json(
+            r#"{"node_type":"x","vcpu_second":1,"gib_second":0,"gb_month_stored":0,"gb_egress":0}"#,
+        )
+        .unwrap();
+        assert_eq!(m.default.node_type, "x");
+        assert_eq!(m.currency, "USD");
+    }
+
+    #[test]
+    fn node_picks_its_rate_card() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.rate_cards.push(card("b", 2.0));
+        m.nodes.insert("node-2".into(), "b".into());
+        assert!(m.validate().is_empty());
+        let c1 = m.price(&interval("s1", "node-1", "t", 0, 10_000), false);
+        let c2 = m.price(&interval("s2", "node-2", "t", 0, 10_000), false);
+        assert_eq!(c1.compute, 10.0);
+        assert_eq!(c2.compute, 20.0);
+    }
+
+    #[test]
+    fn unknown_node_type_is_reported() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.nodes.insert("n".into(), "missing".into());
+        assert_eq!(m.validate().len(), 1);
+    }
+
+    #[test]
+    fn granularity_and_minimum() {
+        let b = BillingRules {
+            granularity_secs: 10,
+            minimum_secs: 60,
+        };
+        assert_eq!(b.billable_secs(12.5, false), 20.0);
+        assert_eq!(b.billable_secs(12.5, true), 60.0);
+        assert_eq!(b.billable_secs(75.0, true), 80.0);
+    }
+
+    #[test]
+    fn minimum_applies_once_per_sandbox() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.billing.minimum_secs = 60;
+        // Out of order on purpose: the earliest start gets the minimum.
+        let is = vec![
+            interval("s1", "n", "t", 10_000, 20_000),
+            interval("s1", "n", "t", 0, 10_000),
+        ];
+        let cs = m.price_all(&is);
+        assert_eq!(cs[0].compute, 10.0);
+        assert_eq!(cs[1].compute, 60.0);
+    }
+
+    #[test]
+    fn adjustments_compound_for_matching_intervals() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.adjustments = vec![
+            Adjustment {
+                name: "acme".into(),
+                selector: Selector {
+                    tenant: Some("acme".into()),
+                    ..Default::default()
+                },
+                multiplier: 0.5,
+            },
+            Adjustment {
+                name: "all".into(),
+                selector: Selector::default(),
+                multiplier: 2.0,
+            },
+        ];
+        let acme = m.price(&interval("s1", "n", "acme", 0, 10_000), false);
+        let other = m.price(&interval("s2", "n", "globex", 0, 10_000), false);
+        assert_eq!(acme.compute, 10.0);
+        assert_eq!(other.compute, 20.0);
+        assert_eq!(acme.total(), 10.0);
+    }
+}

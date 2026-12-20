@@ -45,7 +45,28 @@ change. Schema: [`spec/usage-interval.schema.json`](../spec/usage-interval.schem
 
 - `running`: pays for allocated vCPUs and memory for the whole interval.
 - `paused`: pays for memory, not vCPUs.
-- `snapshotted`: pays for neither; snapshot storage is priced separately (planned).
+- `snapshotted`: pays for neither vCPUs nor memory.
+- Disk (`disk_bytes`: rootfs, overlay, snapshot) is priced per GB-month in
+  every state, with a month counted as 30 days.
 - Egress is priced per GB the guest sent.
 - `idle_compute` = compute cost × (1 − `active_ratio`), where
   `active_ratio` = CPU used ÷ (vCPUs allocated × wall seconds).
+
+## Price model
+
+`mvmeter --rates FILE` takes either a bare rate card (as in
+[`examples/rates.json`](../examples/rates.json)) or a full price model
+([`examples/price-model.json`](../examples/price-model.json)):
+
+| Field | Meaning |
+| --- | --- |
+| `currency` | ISO 4217 code, exported as a metric label. Default `USD`. |
+| `default` | Rate card for any node not listed in `nodes`. |
+| `rate_cards` | Extra rate cards, one per `node_type`. |
+| `nodes` | Node name → `node_type`, to price mixed fleets. |
+| `billing.granularity_secs` | Round each interval up to a multiple of this. `0` bills exact milliseconds. |
+| `billing.minimum_secs` | Minimum billable seconds, applied to each sandbox's earliest interval. |
+| `adjustments` | Discounts or markups: `{name, match: {tenant, node, runtime, labels}, multiplier}`. All set fields must match; matching multipliers compound. |
+
+The idle share of compute always comes from the measured active ratio, so
+rounding and minimums never make a sandbox look busier than it was.

@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
-use mvmeter_core::{CostRecord, RateCard, Rollup, UsageInterval};
+use mvmeter_core::{PriceModel, Rollup, UsageInterval};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -22,7 +22,8 @@ struct Cli {
     )]
     ledger: PathBuf,
 
-    /// Rate card JSON. Defaults to illustrative example prices.
+    /// Price model JSON (or a bare rate card). Defaults to illustrative
+    /// example prices.
     #[arg(long, global = true)]
     rates: Option<PathBuf>,
 
@@ -75,10 +76,9 @@ impl By {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let rates = match &cli.rates {
-        Some(p) => serde_json::from_reader(File::open(p).with_context(|| p.display().to_string())?)
-            .context("parsing rate card")?,
-        None => RateCard::default(),
+    let model = match &cli.rates {
+        Some(p) => load_model(p)?,
+        None => PriceModel::default(),
     };
     let cutoff = match &cli.since {
         Some(s) => now_ms().saturating_sub(parse_window_ms(s)?),
@@ -88,6 +88,7 @@ fn main() -> anyhow::Result<()> {
         .into_iter()
         .filter(|i| i.end_ms >= cutoff)
         .collect::<Vec<_>>();
+    let costs = model.price_all(&intervals);
 
     match cli.cmd {
         Cmd::Intervals => {
@@ -95,8 +96,7 @@ fn main() -> anyhow::Result<()> {
                 "{:<24} {:<12} {:<16} {:>8} {:>7} {:>12}",
                 "SANDBOX", "STATE", "SESSION", "SECS", "ACTIVE", "COST"
             );
-            for i in &intervals {
-                let c = CostRecord::price(i, &rates);
+            for (i, c) in intervals.iter().zip(&costs) {
                 println!(
                     "{:<24} {:<12} {:<16} {:>8.1} {:>7} {:>12}",
                     i.sandbox_id,
@@ -111,10 +111,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::Cost { by } | Cmd::Idle { by } => {
             let idle = matches!(cli.cmd, Cmd::Idle { .. });
             let mut groups: BTreeMap<String, (Rollup, BTreeSet<String>)> = BTreeMap::new();
-            for i in &intervals {
-                let c = CostRecord::price(i, &rates);
+            for (i, c) in intervals.iter().zip(&costs) {
                 let g = groups.entry(by.key(i)).or_default();
-                g.0.add(i, &c);
+                g.0.add(i, c);
                 g.1.insert(i.sandbox_id.clone());
             }
             let mut rows: Vec<(String, Rollup)> = groups
@@ -179,6 +178,18 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading price model {}", path.display()))?;
+    let model = PriceModel::from_json(&text)
+        .with_context(|| format!("parsing price model {}", path.display()))?;
+    let problems = model.validate();
+    if !problems.is_empty() {
+        bail!("invalid price model: {}", problems.join("; "));
+    }
+    Ok(model)
 }
 
 fn read_ledger(path: &PathBuf) -> anyhow::Result<Vec<UsageInterval>> {

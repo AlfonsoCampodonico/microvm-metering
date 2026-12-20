@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const SECS_PER_MONTH: f64 = 30.0 * 86_400.0;
 
 /// Unit prices for one node type. Static file or cloud pricing API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +22,12 @@ impl RateCard {
     /// Memory cost of holding `bytes` for `secs` seconds.
     pub fn mem_cost(&self, bytes: u64, secs: f64) -> f64 {
         bytes as f64 / GIB * secs * self.gib_second
+    }
+
+    /// Storage cost of holding `bytes` of disk for `secs` seconds, with a
+    /// month counted as 30 days.
+    pub fn storage_cost(&self, bytes: u64, secs: f64) -> f64 {
+        bytes as f64 / 1e9 * secs / SECS_PER_MONTH * self.gb_month_stored
     }
 
     /// Egress cost for `bytes` sent.

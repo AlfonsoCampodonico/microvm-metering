@@ -1,0 +1,33 @@
+{
+  "currency": "USD",
+  "default": {
+    "node_type": "example-x86-8vcpu-32gib",
+    "vcpu_second": 0.0000116,
+    "gib_second": 0.0000013,
+    "gb_month_stored": 0.08,
+    "gb_egress": 0.09
+  },
+  "rate_cards": [
+    {
+      "node_type": "example-arm-16vcpu-64gib",
+      "vcpu_second": 0.0000082,
+      "gib_second": 0.0000009,
+      "gb_month_stored": 0.08,
+      "gb_egress": 0.09
+    }
+  ],
+  "nodes": {
+    "node-2": "example-arm-16vcpu-64gib"
+  },
+  "billing": {
+    "granularity_secs": 1,
+    "minimum_secs": 10
+  },
+  "adjustments": [
+    {
+      "name": "acme-committed-use",
+      "match": { "tenant": "acme" },
+      "multiplier": 0.8
+    }
+  ]
+}

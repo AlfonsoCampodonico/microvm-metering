@@ -8,8 +8,10 @@
 
 pub mod cost;
 pub mod interval;
+pub mod pricing;
 pub mod rate_card;
 
 pub use cost::{AllocationPolicy, CostRecord, Rollup};
 pub use interval::{Identity, Resources, SandboxState, UsageInterval};
+pub use pricing::{Adjustment, BillingRules, PriceModel, Selector};
 pub use rate_card::RateCard;

@@ -24,19 +24,28 @@ pub struct CostRecord {
     pub compute: f64,
     pub memory: f64,
     pub egress: f64,
+    /// Disk held by the sandbox (rootfs, overlay, snapshot), per GB-month.
+    #[serde(default)]
+    pub storage: f64,
     /// The share of `compute` spent while the sandbox sat idle.
     pub idle_compute: f64,
 }
 
 impl CostRecord {
     pub fn total(&self) -> f64 {
-        self.compute + self.memory + self.egress
+        self.compute + self.memory + self.egress + self.storage
     }
 
     /// Price one interval. Overhead allocation happens at the aggregator,
     /// across many intervals, and is not applied here.
     pub fn price(interval: &UsageInterval, rates: &RateCard) -> Self {
-        let secs = interval.duration_secs();
+        Self::price_secs(interval, rates, interval.duration_secs())
+    }
+
+    /// Price one interval as if it lasted `secs` billable seconds (after
+    /// rounding and minimums; see [`crate::PriceModel`]). The idle share
+    /// still comes from the measured active ratio.
+    pub fn price_secs(interval: &UsageInterval, rates: &RateCard, secs: f64) -> Self {
         let r = &interval.resources;
         // Paused and snapshotted sandboxes hold no vCPUs.
         let compute = match interval.state {
@@ -53,8 +62,20 @@ impl CostRecord {
             compute,
             memory,
             egress: rates.egress_cost(r.net_tx_bytes),
+            storage: rates.storage_cost(r.disk_bytes, secs),
             idle_compute: compute * (1.0 - interval.active_ratio()),
         }
+    }
+}
+
+impl CostRecord {
+    /// Multiply every cost component by `m` (discounts, markups).
+    pub fn scale(&mut self, m: f64) {
+        self.compute *= m;
+        self.memory *= m;
+        self.egress *= m;
+        self.storage *= m;
+        self.idle_compute *= m;
     }
 }
 
@@ -131,6 +152,18 @@ mod tests {
         let c = CostRecord::price(&interval(SandboxState::Running), &rates());
         assert_eq!(c.compute, 20.0); // 2 vCPU * 10 s * $1
         assert_eq!(c.idle_compute, 15.0); // 75% idle
+    }
+
+    #[test]
+    fn disk_is_priced_per_gb_month_in_any_state() {
+        let mut r = rates();
+        r.gb_month_stored = 1.0;
+        let mut i = interval(SandboxState::Snapshotted);
+        i.resources.disk_bytes = 1_000_000_000;
+        i.end_ms = 30 * 86_400 * 1000; // one 30-day month
+        let c = CostRecord::price(&i, &r);
+        assert!((c.storage - 1.0).abs() < 1e-9);
+        assert_eq!(c.compute, 0.0);
     }
 
     #[test]
