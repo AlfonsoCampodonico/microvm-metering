@@ -29,11 +29,15 @@ pub struct CostRecord {
     pub storage: f64,
     /// The share of `compute` spent while the sandbox sat idle.
     pub idle_compute: f64,
+    /// CPU and memory the runtime reserves on top of the workload (pod
+    /// overhead), priced like `compute` and `memory` but kept apart.
+    #[serde(default)]
+    pub overhead: f64,
 }
 
 impl CostRecord {
     pub fn total(&self) -> f64 {
-        self.compute + self.memory + self.egress + self.storage
+        self.compute + self.memory + self.egress + self.storage + self.overhead
     }
 
     /// Price one interval. Overhead allocation happens at the aggregator,
@@ -56,6 +60,16 @@ impl CostRecord {
             SandboxState::Snapshotted => 0.0,
             _ => rates.mem_cost(r.mem_alloc_bytes, secs),
         };
+        let overhead_cpu = match interval.state {
+            SandboxState::Running => {
+                rates.vcpu_second * r.overhead_cpu_millis as f64 / 1000.0 * secs
+            }
+            _ => 0.0,
+        };
+        let overhead_mem = match interval.state {
+            SandboxState::Snapshotted => 0.0,
+            _ => rates.mem_cost(r.overhead_mem_bytes, secs),
+        };
         CostRecord {
             interval_id: interval.interval_id.clone(),
             identity: interval.identity.clone(),
@@ -64,6 +78,7 @@ impl CostRecord {
             egress: rates.egress_cost(r.net_tx_bytes),
             storage: rates.storage_cost(r.disk_bytes, secs),
             idle_compute: compute * (1.0 - interval.active_ratio()),
+            overhead: overhead_cpu + overhead_mem,
         }
     }
 }
@@ -76,6 +91,7 @@ impl CostRecord {
         self.egress *= m;
         self.storage *= m;
         self.idle_compute *= m;
+        self.overhead *= m;
     }
 }
 
@@ -170,5 +186,25 @@ mod tests {
     fn paused_interval_pays_no_compute() {
         let c = CostRecord::price(&interval(SandboxState::Paused), &rates());
         assert_eq!(c.compute, 0.0);
+    }
+
+    #[test]
+    fn pod_overhead_is_its_own_component_and_in_the_total() {
+        let mut r = rates();
+        r.gib_second = 1.0;
+        let mut i = interval(SandboxState::Running);
+        i.resources.overhead_cpu_millis = 250;
+        i.resources.overhead_mem_bytes = 1 << 29; // 0.5 GiB
+        let c = CostRecord::price(&i, &r);
+        assert_eq!(c.compute, 20.0);
+        // 0.25 vCPU * 10 s + 0.5 GiB * 10 s
+        assert!((c.overhead - 7.5).abs() < 1e-9);
+        assert!((c.total() - 27.5).abs() < 1e-9);
+        // Overhead is not idle workload time.
+        assert_eq!(c.idle_compute, 15.0);
+
+        i.state = SandboxState::Paused;
+        let c = CostRecord::price(&i, &r);
+        assert!((c.overhead - 5.0).abs() < 1e-9); // memory only
     }
 }

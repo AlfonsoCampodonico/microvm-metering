@@ -70,6 +70,20 @@ pub struct Resources {
     /// Packets the guest received.
     #[serde(default)]
     pub net_rx_packets: u64,
+
+    /// CPU the runtime reserves on top of the workload, in millicores
+    /// (Kubernetes pod overhead, e.g. the Kata VMM and shim). Not part of
+    /// `vcpu_alloc`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub overhead_cpu_millis: u64,
+    /// Memory the runtime reserves on top of the workload (pod overhead).
+    /// Not part of `mem_alloc_bytes`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub overhead_mem_bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One sandbox, in one state, between two lifecycle events.

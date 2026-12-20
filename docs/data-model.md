@@ -63,6 +63,12 @@ Where each resource comes from, and its caveats, is in
 - Disk (`disk_bytes`: rootfs, overlay, snapshot) is priced per GB-month in
   every state, with a month counted as 30 days.
 - Egress is priced per GB the guest sent.
+- Pod overhead (`overhead_cpu_millis`, `overhead_mem_bytes`, Kubernetes
+  RuntimeClass overhead such as the Kata VMM and shim) is priced at the same
+  vCPU and GiB rates but reported as its own `overhead` component: CPU while
+  running, memory while running or paused. It is part of `total` unless the
+  price model sets `"billing": {"exclude_overhead": true}`. It never counts
+  toward `idle_compute`.
 - `idle_compute` = compute cost × (1 − `active_ratio`), where
   `active_ratio` = CPU used ÷ (vCPUs allocated × wall seconds).
 
@@ -80,6 +86,7 @@ Where each resource comes from, and its caveats, is in
 | `nodes` | Node name → `node_type`, to price mixed fleets. |
 | `billing.granularity_secs` | Round each interval up to a multiple of this. `0` bills exact milliseconds. |
 | `billing.minimum_secs` | Minimum billable seconds, applied to each sandbox's earliest interval. |
+| `billing.exclude_overhead` | `true` leaves pod overhead unpriced. Default `false`: priced as the `overhead` component. |
 | `adjustments` | Discounts or markups: `{name, match: {tenant, node, runtime, labels}, multiplier}`. All set fields must match; matching multipliers compound. |
 
 The idle share of compute always comes from the measured active ratio, so

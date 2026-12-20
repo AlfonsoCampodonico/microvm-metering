@@ -34,6 +34,11 @@ pub struct BillingRules {
     /// only when it is the sandbox's first one (see [`PriceModel::price`]).
     #[serde(default)]
     pub minimum_secs: u64,
+    /// Leave pod overhead (`overhead_cpu_millis`, `overhead_mem_bytes`)
+    /// unpriced, e.g. when the platform absorbs it. Default: priced, as its
+    /// own `overhead` cost component.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_overhead: bool,
 }
 
 impl BillingRules {
@@ -203,6 +208,9 @@ impl PriceModel {
             .billing
             .billable_secs(i.duration_secs(), first_interval);
         let mut c = CostRecord::price_secs(i, self.card_for(&i.node), secs);
+        if self.billing.exclude_overhead {
+            c.overhead = 0.0;
+        }
         let m = self.multiplier(i);
         if m != 1.0 {
             c.scale(m);
@@ -302,6 +310,7 @@ mod tests {
         let b = BillingRules {
             granularity_secs: 10,
             minimum_secs: 60,
+            ..Default::default()
         };
         assert_eq!(b.billable_secs(12.5, false), 20.0);
         assert_eq!(b.billable_secs(12.5, true), 60.0);
@@ -345,5 +354,17 @@ mod tests {
         assert_eq!(acme.compute, 10.0);
         assert_eq!(other.compute, 20.0);
         assert_eq!(acme.total(), 10.0);
+    }
+
+    #[test]
+    fn overhead_can_be_left_unpriced() {
+        let mut i = interval("vm", "node-1", "acme", 0, 10_000);
+        i.resources.overhead_cpu_millis = 500;
+        let mut m = PriceModel::from(card("t", 1.0));
+        assert_eq!(m.price(&i, false).overhead, 5.0);
+        m.billing.exclude_overhead = true;
+        let c = m.price(&i, false);
+        assert_eq!(c.overhead, 0.0);
+        assert_eq!(c.total(), 10.0);
     }
 }

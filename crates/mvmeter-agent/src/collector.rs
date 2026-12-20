@@ -310,6 +310,8 @@ impl Collector {
                 io_write_ops: e.io.wios.saturating_sub(b.io.wios),
                 net_tx_packets: e.net.rx_packets.saturating_sub(b.net.rx_packets),
                 net_rx_packets: e.net.tx_packets.saturating_sub(b.net.tx_packets),
+                overhead_cpu_millis: 0,
+                overhead_mem_bytes: 0,
             },
             flags: open.flags,
         })

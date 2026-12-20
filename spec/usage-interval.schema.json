@@ -44,13 +44,15 @@
         "io_read_ops": { "type": "integer", "minimum": 0, "description": "io.stat rios delta." },
         "io_write_ops": { "type": "integer", "minimum": 0, "description": "io.stat wios delta." },
         "net_tx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest sent." },
-        "net_rx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest received." }
+        "net_rx_packets": { "type": "integer", "minimum": 0, "description": "Packets the guest received." },
+        "overhead_cpu_millis": { "type": "integer", "minimum": 0, "description": "CPU reserved by the runtime on top of the workload (Kubernetes pod overhead), in millicores. Omitted when zero." },
+        "overhead_mem_bytes": { "type": "integer", "minimum": 0, "description": "Memory reserved by the runtime on top of the workload (pod overhead). Omitted when zero." }
       }
     },
     "flags": {
       "type": "array",
       "description": "Data-quality markers.",
-      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "mem_peak_lifetime"] }
+      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "mem_peak_lifetime", "identity_missing"] }
     }
   }
 }
