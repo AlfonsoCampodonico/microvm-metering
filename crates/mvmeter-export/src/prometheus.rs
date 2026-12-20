@@ -87,8 +87,10 @@ mod tests {
     fn snapshot_storage_is_a_cost_component_and_a_usage_counter() {
         let (mut is, _) = sample();
         is[0].resources.snapshot_bytes = 2_000_000_000;
-        let mut card = mvmeter_core::RateCard::default();
-        card.snapshot_gb_month = Some(30.0 * 86_400.0); // $1 per GB-second
+        let card = mvmeter_core::RateCard {
+            snapshot_gb_month: Some(30.0 * 86_400.0), // $1 per GB-second
+            ..Default::default()
+        };
         let m = mvmeter_core::PriceModel::from(card);
         let cs = m.price_all(&is);
         let s = aggregate(&is, &cs, &[Dimension::Sandbox], "USD");
