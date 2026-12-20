@@ -112,6 +112,7 @@ pub struct Point {
     pub cost_memory: f64,
     pub cost_storage: f64,
     pub cost_egress: f64,
+    pub cost_overhead: f64,
     pub cost_idle_compute: f64,
 }
 
@@ -140,6 +141,7 @@ impl Point {
         self.cost_memory += sign * c.memory;
         self.cost_storage += sign * c.storage;
         self.cost_egress += sign * c.egress;
+        self.cost_overhead += sign * c.overhead;
         self.cost_idle_compute += sign * c.idle_compute;
     }
 }

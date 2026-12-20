@@ -36,6 +36,7 @@ pub(crate) const METRICS: &[MetricDef] = &[
                 (Some(("component", "memory")), p.cost_memory),
                 (Some(("component", "storage")), p.cost_storage),
                 (Some(("component", "egress")), p.cost_egress),
+                (Some(("component", "overhead")), p.cost_overhead),
             ]
         },
     },

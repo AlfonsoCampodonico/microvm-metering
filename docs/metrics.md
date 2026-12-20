@@ -97,7 +97,7 @@ Building aws-lc-rs needs a C compiler (and CMake on some targets).
 
 | Prometheus | OpenTelemetry | Unit | Extra labels |
 | --- | --- | --- | --- |
-| `mvmeter_cost_total` | `mvmeter.cost` | currency | `currency`, `component` (compute, memory, storage, egress) |
+| `mvmeter_cost_total` | `mvmeter.cost` | currency | `currency`, `component` (compute, memory, storage, egress, overhead) |
 | `mvmeter_idle_compute_cost_total` | `mvmeter.cost.idle_compute` | currency | `currency` |
 | `mvmeter_sandbox_seconds_total` | `mvmeter.sandbox.time` | s | |
 | `mvmeter_cpu_allocated_seconds_total` | `mvmeter.cpu.allocated` | s | |
