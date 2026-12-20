@@ -7,13 +7,37 @@ events and host counters, and attributes that cost to the **tenant, session and
 task** that caused it. Think of it as OpenCost for short-lived, idle-heavy,
 VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 
-> **Status: M0 spike.** The host agent meters Firecracker microVMs from the
-> jailer's cgroup v2 tree and writes a local ledger; the CLI prices it, and
-> `mvmeter fleet` pulls every node into one store, allocates shared cost and
-> reconciles against the cloud bill ([docs/fleet.md](docs/fleet.md)). The CLI can export
-> Prometheus and OpenTelemetry metrics ([docs/metrics.md](docs/metrics.md)), and
-> CloudEvents for billing systems ([docs/cloudevents.md](docs/cloudevents.md)). See the
+> **Status: pre-v0.1, not yet validated on real hardware.** Everything below
+> runs and is tested against fake and real cgroup v2, a real tap and network
+> namespace, and a kind cluster with a fake Kata RuntimeClass. It has **not**
+> yet been checked on a real KVM host against Firecracker, Cloud Hypervisor or
+> Kata, and its totals have not been reconciled against a real cloud bill.
+> Treat the numbers as unverified until that happens. See the
 > [roadmap](docs/roadmap.md).
+
+## What works today
+
+| Area | What | Docs |
+| --- | --- | --- |
+| Runtimes | Firecracker (jailer cgroups), Cloud Hypervisor (`--event-monitor` files), Kata Containers pods on Kubernetes (`--runtimes kata`) | [architecture](docs/architecture.md), [kata](docs/kata.md) |
+| Lifecycle | Exact start/stop from cgroup `populated`; pause/resume from the cgroup freezer; Firecracker API pauses and snapshots via `mvmeter-agent notify` or the event socket | [architecture](docs/architecture.md) |
+| Collectors | CPU user/system/throttled, memory peak, swap, IO bytes and ops, OOM kills, tap bytes and packets, pod overhead, snapshot storage | [collectors](docs/collectors.md) |
+| Idle sampler | Per-VM idle stretches sampled in the agent (`--idle-sample 1s`, `--idle-below 5`) | [collectors](docs/collectors.md#idle-sampler) |
+| Ledger | SQLite by default (`/var/lib/mvmeter/intervals.db`), JSON lines optional, `mvmeter import` between them | [ledger](docs/ledger.md) |
+| Shutdown | SIGTERM/SIGINT flush, plus a checkpoint so a restarted agent meters the gap (`agent_restart`, `missed_stop`) | [ledger](docs/ledger.md) |
+| Pricing | Price model: per-node rate cards, rounding, minimums, per-tenant adjustments; overhead and snapshot storage as their own cost components | [data model](docs/data-model.md#price-model) |
+| What-if | `idle --what-if pause=30s\|snapshot=5m`: one measured figure for sampled runs, a low/high range otherwise | [what-if](docs/what-if.md) |
+| Metrics | `mvmeter serve` (Prometheus, incremental) and `mvmeter export` (OTLP/HTTP), both over TLS with post-quantum key exchange, optional mTLS | [metrics](docs/metrics.md) |
+| Billing export | CloudEvents (`export --format cloudevents`, `--events-endpoint`), `--events-checkpoint` sends only new intervals | [cloudevents](docs/cloudevents.md) |
+| Dashboards | Grafana board for cost, idle spend, usage and ledger lag | [dashboards](dashboards/README.md) |
+| Fleet | `mvmeter fleet pull \| cost \| reconcile \| nodes`: pulls every node's ledger from `serve` over HTTPS with a `seq` cursor, allocates VMM overhead, warm pools and idle capacity by policy, and reconciles against the cloud bill | [fleet](docs/fleet.md) |
+| Kubernetes | Helm chart (agent DaemonSet, exporter, ServiceMonitor, optional dashboard ConfigMap), container image, kind e2e in CI | [kubernetes](docs/kubernetes.md) |
+
+In progress, with library code on `main` but no CLI or docs yet:
+
+- **Token join**: reads token usage from OpenTelemetry GenAI spans and prices
+  it per model through the price model's `tokens` list, so a session's total
+  can include its model calls. Not yet exposed in `cost`.
 
 ## Why
 
@@ -44,6 +68,9 @@ their own fleets have no open-source equivalent. More in
  process exits ──populated=0──▶ close interval: cpu.stat, memory.peak,  ──▶ cost / idle
                                tap bytes, identity sidecar ──▶ ledger      by session…
 ```
+
+Cloud Hypervisor and Kata follow the same model with their own start and
+stop signals (event-monitor files, pod cgroups plus the pod watch).
 
 No polling: the kernel raises an inotify event when a cgroup's `populated`
 flag flips, so start and stop times are exact and the final counters are read
@@ -122,7 +149,21 @@ mvmeter export --events-checkpoint /var/lib/mvmeter/events.checkpoint.json \
   --events-endpoint https://openmeter.example/api/v1/events   # only what's new each run
 ```
 
-See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
+Both speak HTTPS: `serve --tls-cert/--tls-key` (add `--tls-client-ca` for
+mutual TLS) and `export --client-cert/--client-key`. TLS uses rustls with
+X25519MLKEM768 post-quantum key exchange. A Grafana board for these metrics is
+in [dashboards/](dashboards/README.md).
+
+On Kubernetes, the Helm chart runs the agent as a DaemonSet with `serve` beside
+it:
+
+```bash
+helm install mvmeter deploy/helm/mvmeter -n mvmeter --create-namespace \
+  --set image.repository=ghcr.io/<you>/mvmeter --set serviceMonitor.enabled=true
+```
+
+See [docs/kubernetes.md](docs/kubernetes.md) for values, host paths and the
+kind e2e, and [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 
 ## Layout
 
@@ -135,6 +176,7 @@ See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 | `crates/mvmeter-fleet` | Fleet aggregator: pull node ledgers, allocation policies, bill reconciliation |
 | `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve`, `import`, `fleet` |
 | `dashboards/` | Grafana dashboard for the Prometheus metrics |
+| `deploy/` | Dockerfile, Helm chart, kind e2e script |
 | `spec/` | Usage-interval JSON Schema, usable without the agent |
 | `docs/` | Problem, architecture, data model, roadmap |
 

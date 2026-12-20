@@ -1,8 +1,11 @@
 # Roadmap
 
-Each milestone ends with something you can demo.
+Each milestone ends with something you can demo. Status as of 2026-12-20:
+pre-v0.1. Nothing has been validated on a real KVM host or reconciled against
+a real cloud bill yet, so every exit criterion that needs real hardware is
+still open.
 
-1. **M0: Spike** *(in progress)*. A Rust agent on one host that watches
+1. **M0: Spike** *(built; exit not met)*. A Rust agent on one host that watches
    Firecracker start and stop events and reads cgroup v2 stats.
    - Done: inotify cgroup watcher, collector, JSONL ledger, identity sidecars,
      `mvmeter cost | idle | intervals`, tests on fake and real cgroup v2.
@@ -11,9 +14,9 @@ Each milestone ends with something you can demo.
    - Also done: Cloud Hypervisor adapter (event-monitor file), pause and
      resume from the cgroup freezer, and an event socket plus
      `mvmeter-agent notify` for Firecracker API-socket pauses and snapshots.
-   - Exit: correct intervals for 1,000 sandboxes of 5 to 60 seconds on a real
-     Firecracker host, checked against VMM logs.
-2. **M1: MVP ledger.** SQLite store, static rate card file, graceful shutdown
+   - Exit (open, needs a real host): correct intervals for 1,000 sandboxes of
+     5 to 60 seconds on a real Firecracker host, checked against VMM logs.
+2. **M1: MVP ledger** *(built; exit not met on a real node)*. SQLite store, static rate card file, graceful shutdown
    (flush open intervals on SIGTERM), and the pause simulator.
    - Done: SQLite ledger (`mvmeter-store`), `mvmeter import` from JSONL,
      incremental `serve` that reads only new intervals per scrape.
@@ -25,11 +28,13 @@ Each milestone ends with something you can demo.
      `--what-if` gives one measured figure for sampled runs.
    - Exit: `mvmeter cost --by session --since 24h` and
      `mvmeter idle --what-if pause=30s` work on one node.
-3. **M2: Fleet.** Central aggregator, OTel metrics and CloudEvents export,
+3. **M2: Fleet** *(in progress)*. Central aggregator, OTel metrics and CloudEvents export,
    allocation policies for VMM overhead and warm pools.
    - Done: CloudEvents export (`export --format cloudevents`, batch push
      with `--events-endpoint`, `--events-checkpoint` to send only new
      intervals, OpenMeter-ready; docs/cloudevents.md).
+   - Done: OTLP push and Prometheus `serve` over TLS with post-quantum key
+     exchange and optional mTLS.
    - Done: fleet aggregator (`mvmeter fleet pull | cost | reconcile | nodes`,
      crate `mvmeter-fleet`): pull over HTTPS with a `seq` cursor, dedupe by
      `interval_id`, node capacity and uptime, allocation policies for VMM
@@ -37,21 +42,28 @@ Each milestone ends with something you can demo.
      that exits non-zero outside tolerance ([fleet.md](fleet.md)).
    - Next: run `fleet reconcile` on a real cluster for a billing month.
    - Exit: the cluster total matches the cloud bill within 5%.
-4. **M3: Kubernetes and Kata.** RuntimeClass-aware adapter, pod-overhead
+4. **M3: Kubernetes and Kata** *(built; real Kata node check open)*. RuntimeClass-aware adapter, pod-overhead
    accounting, identity from pod labels and annotations.
    - Done: `--runtimes kata` (pod cgroups + pod list/watch, class name or
      handler match), identity from annotations and labels, workload size
      from limits or requests, `spec.overhead` recorded and priced as its own
      `overhead` component. See [kata.md](kata.md).
-   - To do: chart values and RBAC for `kata`, a kind e2e with a fake Kata
-     RuntimeClass, and a check on a real Kata node.
+   - Done: container image, Helm chart (DaemonSet, exporter, ServiceMonitor,
+     `kata` values and RBAC, optional Grafana dashboard ConfigMap), kind e2e
+     with a fake Kata RuntimeClass in CI ([kubernetes.md](kubernetes.md)).
+   - To do: a check on a real Kata node.
    - Exit: runs as a DaemonSet with a Helm chart.
-5. **M4: Token join and v0.1.** Join OTel GenAI spans by session, a Grafana
-   board, docs.
+5. **M4: Token join and v0.1** *(in progress)*. Join OTel GenAI spans by
+   session, a Grafana board, docs.
+   - Done: Grafana board (`dashboards/mvmeter-cost.json`).
+   - In progress: GenAI span reader and per-model token pricing in the price
+     model. Still to do: wire tokens into `cost` and the exports, and docs.
    - Exit: one end-to-end example (agent session → compute + tokens → total).
-6. **M5: Snapshots.** Pause, snapshot and restore events are in (M0); still
-   to do: storage cost for snapshotted state, and carrying a session across
-   a restore into a new VMM.
+6. **M5: Snapshots** *(in progress)*. Pause, snapshot and restore events
+   are in (M0).
+   - Done: snapshot storage priced as its own `snapshot` cost component, in
+     the metrics and CloudEvents.
+   - To do: carrying a session across a restore into a new VMM.
    - Exit: one session spanning pause, snapshot and restore shows as one
      continuous cost line.
 
