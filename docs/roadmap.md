@@ -53,7 +53,7 @@ still open.
      with a fake Kata RuntimeClass in CI ([kubernetes.md](kubernetes.md)).
    - To do: a check on a real Kata node.
    - Exit: runs as a DaemonSet with a Helm chart.
-5. **M4: Token join and v0.1** *(in progress)*. Join OTel GenAI spans by
+5. **M4: Token join and v0.1** *(built; v0.1 not tagged)*. Join OTel GenAI spans by
    session, a Grafana board, docs.
    - Done: Grafana board (`dashboards/mvmeter-cost.json`).
    - Done: `--spans` reads OTLP/JSON GenAI spans, `tokens` prices in the
