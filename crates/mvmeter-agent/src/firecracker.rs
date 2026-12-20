@@ -8,8 +8,10 @@
 //! start and stop times without polling, and the cgroup directory is still
 //! there at stop time, so the final `cpu.stat` read is complete.
 //!
-//! Pause and resume happen over the Firecracker API socket and are invisible
-//! to cgroups; they arrive with the API-socket adapter in a later milestone.
+//! Pausing through the cgroup freezer (`echo 1 > cgroup.freeze`) flips
+//! `frozen` in the same file, so it is reported as `Pause` and `Resume` too.
+//! Pausing through the Firecracker API socket (`PATCH /vm`) leaves cgroups
+//! untouched and needs a separate event source.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,6 +33,8 @@ struct Watched {
     id: String,
     path: PathBuf,
     running: bool,
+    /// The cgroup freezer has stopped every task (reported as a pause).
+    frozen: bool,
     /// cgroup CPU time already accounted for by a closed interval.
     metered_usec: u64,
 }
@@ -99,6 +103,7 @@ impl CgroupWatcher {
                 id: id.to_string(),
                 path,
                 running: false,
+                frozen: false,
                 metered_usec: 0,
             },
         );
@@ -118,6 +123,7 @@ impl CgroupWatcher {
         let Ok(populated) = cgroup::populated(&w.path) else {
             return;
         };
+        let frozen = populated && cgroup::frozen(&w.path).unwrap_or(false);
         let event = |kind, partial_start, missed_start| LifecycleEvent {
             sandbox_id: w.id.clone(),
             kind,
@@ -130,12 +136,18 @@ impl CgroupWatcher {
             (false, true) => {
                 self.pending
                     .push_back(event(LifecycleKind::Start, initial_scan, false));
+                if frozen {
+                    self.pending
+                        .push_back(event(LifecycleKind::Pause, false, false));
+                }
                 w.running = true;
+                w.frozen = frozen;
             }
             (true, false) => {
                 self.pending
                     .push_back(event(LifecycleKind::Stop, false, false));
                 w.running = false;
+                w.frozen = false;
                 w.metered_usec = cgroup::cpu_usage_usec(&w.path).unwrap_or(w.metered_usec);
             }
             (false, false) => {
@@ -152,7 +164,17 @@ impl CgroupWatcher {
                     w.metered_usec = usage;
                 }
             }
-            (true, true) => {}
+            (true, true) => {
+                if frozen != w.frozen {
+                    let kind = if frozen {
+                        LifecycleKind::Pause
+                    } else {
+                        LifecycleKind::Resume
+                    };
+                    self.pending.push_back(event(kind, false, false));
+                    w.frozen = frozen;
+                }
+            }
         }
     }
 

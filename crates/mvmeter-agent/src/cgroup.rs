@@ -161,6 +161,13 @@ pub fn populated(cgroup: &Path) -> io::Result<bool> {
         .ok_or_else(|| invalid("populated missing from cgroup.events"))
 }
 
+/// `frozen` from `cgroup.events`: true once `cgroup.freeze` has stopped
+/// every task in the cgroup. Missing on kernels without the v2 freezer.
+pub fn frozen(cgroup: &Path) -> io::Result<bool> {
+    let events = fs::read_to_string(cgroup.join("cgroup.events"))?;
+    Ok(keyed(&events, "frozen") == Some(1))
+}
+
 /// vCPUs implied by `cpu.max` (`quota period`), rounded up. `None` if unlimited.
 pub fn cpu_max_vcpus(cgroup: &Path) -> Option<u32> {
     let raw = fs::read_to_string(cgroup.join("cpu.max")).ok()?;
