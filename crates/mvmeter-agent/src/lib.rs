@@ -14,9 +14,12 @@ pub mod cloud_hypervisor;
 pub mod collector;
 pub mod firecracker;
 pub mod identity;
+pub mod kata;
+pub mod kube;
 pub mod ledger;
 pub mod net;
 pub mod notify;
+pub mod pod;
 pub mod shutdown;
 
 pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta};

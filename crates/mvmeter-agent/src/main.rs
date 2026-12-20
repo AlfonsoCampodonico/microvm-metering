@@ -15,10 +15,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mvmeter_agent::{
     adapter::{self, Feed},
     checkpoint::{self, Checkpoint},
-    cloud_hypervisor, firecracker,
+    cloud_hypervisor, firecracker, kata, kube,
     ledger::Ledger,
     notify::{self, Notification},
-    shutdown, Collector,
+    pod, shutdown, Collector,
 };
 
 /// Meter microVMs on this host and append usage intervals to a ledger.
@@ -43,6 +43,8 @@ enum Command {
 enum Runtime {
     Firecracker,
     CloudHypervisor,
+    /// Kata Containers pods on Kubernetes.
+    Kata,
 }
 
 #[derive(clap::Args)]
@@ -84,9 +86,102 @@ struct RunArgs {
     #[arg(long)]
     identity_dir: Option<PathBuf>,
 
-    /// Node name recorded on each interval. Defaults to the hostname.
-    #[arg(long)]
+    /// Node name recorded on each interval, and the node whose pods the
+    /// kata runtime lists. Defaults to the hostname.
+    #[arg(long, env = "NODE_NAME")]
     node: Option<String>,
+
+    #[command(flatten)]
+    kube: KubeArgs,
+}
+
+/// Options for `--runtimes kata`.
+#[derive(clap::Args)]
+struct KubeArgs {
+    /// cgroup v2 directory holding kubelet's pod cgroups. Default: the
+    /// first of /sys/fs/cgroup/kubepods.slice (systemd driver) and
+    /// /sys/fs/cgroup/kubepods (cgroupfs driver) that exists.
+    #[arg(long, env = "MVMETER_KUBE_CGROUP_ROOT")]
+    kube_cgroup_root: Option<PathBuf>,
+
+    /// Kubernetes API URL, e.g. `http://127.0.0.1:8001` for `kubectl
+    /// proxy`. Default: the in-cluster service account.
+    #[arg(long, env = "MVMETER_KUBE_API")]
+    kube_api: Option<String>,
+
+    /// RuntimeClass names to meter (`*` wildcards).
+    #[arg(
+        long,
+        env = "MVMETER_KATA_RUNTIME_CLASSES",
+        value_delimiter = ',',
+        default_value = "kata*"
+    )]
+    kata_runtime_classes: Vec<pod::Pattern>,
+
+    /// RuntimeClass handlers to meter, for classes named otherwise. Needs
+    /// `get` on runtimeclasses. Empty turns the lookup off.
+    #[arg(
+        long,
+        env = "MVMETER_KATA_HANDLERS",
+        value_delimiter = ',',
+        default_value = "kata*"
+    )]
+    kata_handlers: Vec<pod::Pattern>,
+
+    /// Pod annotation or label keys for the tenant, first match wins.
+    #[arg(
+        long,
+        env = "MVMETER_TENANT_KEYS",
+        value_delimiter = ',',
+        default_value = "mvmeter.io/tenant"
+    )]
+    tenant_keys: Vec<String>,
+
+    /// Pod annotation or label keys for the session.
+    #[arg(
+        long,
+        env = "MVMETER_SESSION_KEYS",
+        value_delimiter = ',',
+        default_value = "mvmeter.io/session"
+    )]
+    session_keys: Vec<String>,
+
+    /// Pod annotation or label keys for the task.
+    #[arg(
+        long,
+        env = "MVMETER_TASK_KEYS",
+        value_delimiter = ',',
+        default_value = "mvmeter.io/task"
+    )]
+    task_keys: Vec<String>,
+
+    /// Pod annotation or label keys copied into interval labels.
+    #[arg(long, env = "MVMETER_POD_LABELS", value_delimiter = ',')]
+    pod_labels: Vec<String>,
+
+    /// Use the pod's namespace as the tenant when no tenant key is set.
+    #[arg(long, env = "MVMETER_TENANT_FROM_NAMESPACE")]
+    tenant_from_namespace: bool,
+}
+
+impl KubeArgs {
+    fn policy(&self) -> pod::PodPolicy {
+        let nonempty = |v: &[String]| v.iter().filter(|s| !s.is_empty()).cloned().collect();
+        pod::PodPolicy {
+            runtime_classes: self.kata_runtime_classes.clone(),
+            handlers: self
+                .kata_handlers
+                .iter()
+                .filter(|p| !p.is_empty())
+                .cloned()
+                .collect(),
+            tenant_keys: nonempty(&self.tenant_keys),
+            session_keys: nonempty(&self.session_keys),
+            task_keys: nonempty(&self.task_keys),
+            copy_keys: nonempty(&self.pod_labels),
+            tenant_from_namespace: self.tenant_from_namespace,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -190,6 +285,33 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                     w.dir().display()
                 );
                 runtimes.push(("cloud-hypervisor", args.ch_cgroup_root.clone()));
+                adapter::spawn(w, tx.clone());
+            }
+            Runtime::Kata => {
+                let k = &args.kube;
+                let root = match &k.kube_cgroup_root {
+                    Some(r) => r.clone(),
+                    None => kata::detect_cgroup_root()
+                        .context("no kubepods cgroup found; pass --kube-cgroup-root")?,
+                };
+                let cfg = match &k.kube_api {
+                    Some(url) => kube::KubeConfig::url(url),
+                    None => kube::KubeConfig::in_cluster()?,
+                };
+                let client = kube::Client::new(cfg)?;
+                let policy = k.policy();
+                // List before watching cgroups, so pods running now are
+                // classified at once.
+                let (pods, version) =
+                    kata::list_pods(&client, &node, &policy).context("listing this node's pods")?;
+                let w = kata::KataWatcher::new(&root, pods)
+                    .with_context(|| format!("watching {}", root.display()))?;
+                eprintln!(
+                    "mvmeter-agent: kata: watching {} for pods on {node}",
+                    w.root().display()
+                );
+                kata::spawn_pod_watch(client, node.clone(), policy, version, w.pod_sender());
+                runtimes.push(("kata", root));
                 adapter::spawn(w, tx.clone());
             }
         }
