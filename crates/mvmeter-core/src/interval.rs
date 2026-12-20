@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::IdleStretches;
+
 /// Lifecycle state a sandbox was in for the duration of an interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +90,11 @@ pub struct Resources {
     /// VMM has exited. Priced per GB-month as the `snapshot` cost component.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub snapshot_bytes: u64,
+
+    /// When, within a running interval, the sandbox sat idle, from the
+    /// agent's idle sampler. Absent when sampling was off or not possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<IdleStretches>,
 }
 
 fn is_zero(n: &u64) -> bool {

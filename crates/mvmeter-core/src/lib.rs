@@ -7,6 +7,7 @@
 //! rates or policies change.
 
 pub mod cost;
+pub mod idle;
 pub mod interval;
 pub mod pricing;
 pub mod rate_card;
@@ -14,6 +15,7 @@ pub mod tokens;
 pub mod whatif;
 
 pub use cost::{AllocationPolicy, CostRecord, Rollup};
+pub use idle::IdleStretches;
 pub use interval::{Identity, Resources, SandboxState, UsageInterval};
 pub use pricing::{Adjustment, BillingRules, PriceModel, Selector};
 pub use rate_card::RateCard;
