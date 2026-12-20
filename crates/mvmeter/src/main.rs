@@ -1,11 +1,12 @@
 //! `mvmeter`: price and summarize a ledger of usage intervals.
 
+mod checkpoint;
 mod http;
 mod tls;
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::BufReader,
     path::{Path, PathBuf},
 };
@@ -167,6 +168,11 @@ struct EventArgs {
     /// and id.
     #[arg(long, default_value = "mvmeter")]
     source: String,
+    /// Send only intervals added since the last run, keeping the cursor in
+    /// this file (written after every accepted batch). Needs a SQLite
+    /// ledger. Implies --format cloudevents.
+    #[arg(long, env = "MVMETER_EVENTS_CHECKPOINT")]
+    events_checkpoint: Option<PathBuf>,
     /// Events per POST, sent as application/cloudevents-batch+json. 1 sends
     /// each event alone as application/cloudevents+json.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
@@ -286,6 +292,30 @@ fn main() -> anyhow::Result<()> {
             acc.add(&batch);
             Ok(prometheus::render(acc.snapshot()))
         });
+    }
+    if let Cmd::Export {
+        push,
+        events:
+            events @ EventArgs {
+                events_checkpoint: Some(path),
+                ..
+            },
+        ..
+    } = &cli.cmd
+    {
+        let sub = matches
+            .subcommand_matches("export")
+            .expect("export matches");
+        let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
+        return export_events_since_checkpoint(
+            &cli.ledger,
+            &model,
+            cutoff,
+            events,
+            push,
+            sub,
+            path,
+        );
     }
     let (intervals, costs) = load()?;
 
@@ -524,9 +554,7 @@ fn export_events(
     push: &PushArgs,
     m: &ArgMatches,
 ) -> anyhow::Result<()> {
-    if m.value_source("endpoint") == Some(ValueSource::CommandLine) {
-        bail!("--endpoint pushes OTLP metrics; use --events-endpoint for CloudEvents");
-    }
+    let target = events_target(args, push, m)?;
     let subject = |i: &UsageInterval| args.subject.value(i);
     let opts = cloudevents::Options {
         source: &args.source,
@@ -534,23 +562,116 @@ fn export_events(
         subject: &subject,
     };
     let events = cloudevents::events(intervals, costs, &opts);
+    let mut sent = 0;
+    for chunk in events.chunks(args.batch_size as usize) {
+        if !deliver(&target, chunk, sent, events.len())? {
+            return Ok(());
+        }
+        sent += chunk.len();
+    }
+    if let Some(o) = &target {
+        eprintln!("mvmeter: pushed {sent} events to {}", o.endpoint);
+    }
+    Ok(())
+}
+
+/// `--events-checkpoint`: send only intervals added to the SQLite ledger
+/// since the last successful run, saving the cursor after every batch.
+fn export_events_since_checkpoint(
+    ledger: &Path,
+    model: &PriceModel,
+    cutoff_ms: u64,
+    args: &EventArgs,
+    push: &PushArgs,
+    m: &ArgMatches,
+    path: &Path,
+) -> anyhow::Result<()> {
+    if LedgerFormat::detect(ledger) != LedgerFormat::Sqlite {
+        bail!("--events-checkpoint needs a SQLite ledger (*.db); see `mvmeter import`");
+    }
+    let target = events_target(args, push, m)?;
+    let db = SqliteLedger::open_existing(ledger)
+        .with_context(|| format!("opening ledger {}", ledger.display()))?;
+    let ledger_id = db.ledger_id()?;
+    let mut seq = match checkpoint::load(path)? {
+        Some(c) if c.ledger_id == ledger_id => c.seq,
+        Some(_) => {
+            eprintln!(
+                "mvmeter: {} belongs to another ledger; sending from the start",
+                path.display()
+            );
+            0
+        }
+        None => 0,
+    };
+    let subject = |i: &UsageInterval| args.subject.value(i);
+    let opts = cloudevents::Options {
+        source: &args.source,
+        currency: &model.currency,
+        subject: &subject,
+    };
+    // Price as a full read would: minimum_secs goes to each sandbox's first
+    // interval in the whole ledger, which may have been sent long ago.
+    let mut firsts: HashMap<String, Option<String>> = HashMap::new();
+    let limit = u32::try_from(args.batch_size).unwrap_or(u32::MAX);
+    let mut sent = 0;
+    loop {
+        let page = db.read_page(seq, limit)?;
+        if page.intervals.is_empty() {
+            break;
+        }
+        let mut events = Vec::with_capacity(page.intervals.len());
+        for i in page.intervals.iter().filter(|i| i.end_ms >= cutoff_ms) {
+            let first = match firsts.get(&i.sandbox_id) {
+                Some(f) => f.clone(),
+                None => {
+                    let f = db.first_interval_id(&i.sandbox_id)?;
+                    firsts.insert(i.sandbox_id.clone(), f.clone());
+                    f
+                }
+            };
+            let cost = model.price(i, first.as_deref() == Some(i.interval_id.as_str()));
+            events.push(cloudevents::event(i, &cost, &opts));
+        }
+        if !events.is_empty() && !deliver(&target, &events, sent, sent + events.len())? {
+            return Ok(());
+        }
+        sent += events.len();
+        seq = page.next;
+        checkpoint::save(
+            path,
+            &checkpoint::Checkpoint {
+                ledger_id: ledger_id.clone(),
+                seq,
+            },
+        )?;
+        if page.next >= page.max {
+            break;
+        }
+    }
+    match &target {
+        Some(o) => eprintln!("mvmeter: pushed {sent} new events to {}", o.endpoint),
+        None => eprintln!("mvmeter: printed {sent} new events"),
+    }
+    Ok(())
+}
+
+/// Where events go: `Some` to push, `None` to print.
+fn events_target(
+    args: &EventArgs,
+    push: &PushArgs,
+    m: &ArgMatches,
+) -> anyhow::Result<Option<http::PushOptions>> {
+    if m.value_source("endpoint") == Some(ValueSource::CommandLine) {
+        bail!("--endpoint pushes OTLP metrics; use --events-endpoint for CloudEvents");
+    }
     let Some(url) = &args.events_endpoint else {
-        // JSON lines; stop quietly if the reader (e.g. `head`) goes away.
-        use std::io::Write;
-        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-        let written = events
-            .iter()
-            .try_for_each(|e| writeln!(out, "{e}"))
-            .and_then(|()| out.flush());
-        return match written {
-            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
-            _ => Ok(()),
-        };
+        return Ok(None);
     };
     // Credentials meant for the OTLP collector must not reach another
     // host, so the shared TLS options count only when given as flags.
     let flag = |id: &str| m.value_source(id) == Some(ValueSource::CommandLine);
-    let opts = http::PushOptions {
+    Ok(Some(http::PushOptions {
         endpoint: url.clone(),
         headers: match &args.events_headers {
             Some(h) => http::parse_headers(h)?,
@@ -564,27 +685,44 @@ fn export_events(
             .filter(|_| flag("client_cert") && flag("client_key")),
         timeout: std::time::Duration::from_secs(push.timeout_secs),
         pq_only: push.require_post_quantum,
-    };
-    let size = args.batch_size as usize;
-    let mut sent = 0;
-    for chunk in events.chunks(size) {
-        let result = if size == 1 {
-            http::post(&opts, cloudevents::CONTENT_TYPE, &chunk[0].to_string())
-        } else {
-            let body = serde_json::Value::Array(chunk.to_vec()).to_string();
-            http::post(&opts, cloudevents::BATCH_CONTENT_TYPE, &body)
+    }))
+}
+
+/// Push one batch, or print it as JSON lines. `Ok(false)` means stdout was
+/// closed (e.g. piped into `head`): stop quietly, without moving on.
+/// `sent` and `total` are only for the error message.
+fn deliver(
+    target: &Option<http::PushOptions>,
+    batch: &[serde_json::Value],
+    sent: usize,
+    total: usize,
+) -> anyhow::Result<bool> {
+    let Some(opts) = target else {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        let written = batch
+            .iter()
+            .try_for_each(|e| writeln!(out, "{e}"))
+            .and_then(|()| out.flush());
+        return match written {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+            Err(e) => Err(e.into()),
         };
-        result.with_context(|| {
-            format!(
-                "pushed {sent} of {} events before this failed; re-running is safe, \
-                 receivers deduplicate on source and id",
-                events.len()
-            )
-        })?;
-        sent += chunk.len();
-    }
-    eprintln!("mvmeter: pushed {sent} events to {url}");
-    Ok(())
+    };
+    let result = if batch.len() == 1 {
+        http::post(opts, cloudevents::CONTENT_TYPE, &batch[0].to_string())
+    } else {
+        let body = serde_json::Value::Array(batch.to_vec()).to_string();
+        http::post(opts, cloudevents::BATCH_CONTENT_TYPE, &body)
+    };
+    result.with_context(|| {
+        format!(
+            "pushed {sent} of {total} events before this failed; re-running is safe, \
+             receivers deduplicate on source and id"
+        )
+    })?;
+    Ok(true)
 }
 
 fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
