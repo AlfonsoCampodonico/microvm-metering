@@ -124,6 +124,9 @@ session` against the ledger instead.
 
 ## Useful queries
 
+A ready-made Grafana board built on these metrics is in
+[dashboards/](../dashboards/README.md).
+
 ```promql
 # Spend per tenant over the last day
 sum by (tenant) (increase(mvmeter_cost_total[1d]))

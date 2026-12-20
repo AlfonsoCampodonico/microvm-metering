@@ -124,6 +124,7 @@ See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 | `crates/mvmeter-export` | Metric aggregation, Prometheus text and OTLP JSON |
 | `crates/mvmeter-store` | Interval ledgers: JSON lines and SQLite |
 | `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve`, `import` |
+| `dashboards/` | Grafana dashboard for the Prometheus metrics |
 | `spec/` | Usage-interval JSON Schema, usable without the agent |
 | `docs/` | Problem, architecture, data model, roadmap |
 
