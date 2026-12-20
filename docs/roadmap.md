@@ -1,7 +1,7 @@
 # Roadmap
 
 Each milestone ends with something you can demo. Status as of 2026-12-20:
-pre-v0.1. Nothing has been validated on a real KVM host or reconciled against
+v0.1.0. Nothing has been validated on a real KVM host or reconciled against
 a real cloud bill yet, so every exit criterion that needs real hardware is
 still open.
 
@@ -53,7 +53,7 @@ still open.
      with a fake Kata RuntimeClass in CI ([kubernetes.md](kubernetes.md)).
    - To do: a check on a real Kata node.
    - Exit: runs as a DaemonSet with a Helm chart.
-5. **M4: Token join and v0.1** *(built; v0.1 not tagged)*. Join OTel GenAI spans by
+5. **M4: Token join and v0.1** *(built; v0.1.0 tagged)*. Join OTel GenAI spans by
    session, a Grafana board, docs.
    - Done: Grafana board (`dashboards/mvmeter-cost.json`).
    - Done: `--spans` reads OTLP/JSON GenAI spans, `tokens` prices in the

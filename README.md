@@ -7,13 +7,13 @@ events and host counters, and attributes that cost to the **tenant, session and
 task** that caused it. Think of it as OpenCost for short-lived, idle-heavy,
 VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 
-> **Status: pre-v0.1, not yet validated on real hardware.** Everything below
+> **Status: v0.1.0, not yet validated on real hardware.** Everything below
 > runs and is tested against fake and real cgroup v2, a real tap and network
 > namespace, and a kind cluster with a fake Kata RuntimeClass. It has **not**
 > yet been checked on a real KVM host against Firecracker, Cloud Hypervisor or
 > Kata, and its totals have not been reconciled against a real cloud bill.
 > Treat the numbers as unverified until that happens. See the
-> [roadmap](docs/roadmap.md).
+> [roadmap](docs/roadmap.md) and [changelog](CHANGELOG.md).
 
 ## What works today
 
