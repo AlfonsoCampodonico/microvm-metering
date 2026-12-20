@@ -65,8 +65,13 @@ still open.
 6. **M5: Snapshots** *(in progress)*. Pause, snapshot and restore events
    are in (M0).
    - Done: snapshot storage priced as its own `snapshot` cost component, in
-     the metrics and CloudEvents.
-   - To do: carrying a session across a restore into a new VMM.
+     the metrics and CloudEvents. The agent measures it (allocated bytes of
+     the snapshot's paths, or a reported size) and keeps metering it after
+     the VMM exits, until restore, `discard` or deletion, across agent
+     restarts; `snapshot=` what-if charges for it
+     ([snapshots.md](snapshots.md)).
+   - To do: carrying a session across a restore into a new VMM under a new
+     sandbox ID or on another node.
    - Exit: one session spanning pause, snapshot and restore shows as one
      continuous cost line.
 

@@ -50,7 +50,7 @@ Where each resource comes from, and its caveats, is in
 | Concept | Meaning |
 | --- | --- |
 | Usage interval | Raw measurement; append-only, never edited |
-| Rate card | Price per vCPU-second, GiB-second, GB-month stored and GB egress, per node type |
+| Rate card | Price per vCPU-second, GiB-second, GB-month stored (optionally a separate GB-month for snapshots) and GB egress, per node type |
 | Allocation policy | How overhead and idle capacity are spread: by allocated, by used, or to a named owner |
 | Cost record | Interval × rate card × policy; can be rebuilt at any time |
 | Rollup | All cost records for one tenant, session or task, plus (later) joined token spend |
@@ -62,6 +62,11 @@ Where each resource comes from, and its caveats, is in
 - `snapshotted`: pays for neither vCPUs nor memory.
 - Disk (`disk_bytes`: rootfs, overlay, snapshot) is priced per GB-month in
   every state, with a month counted as 30 days.
+- Snapshot storage (`snapshot_bytes`) is priced per GB-month in every state,
+  as its own `snapshot` component, at `snapshot_gb_month` (default
+  `gb_month_stored`). It is held from the snapshot until it is restored,
+  discarded or deleted, also after the VMM exits; see
+  [snapshots.md](snapshots.md).
 - Egress is priced per GB the guest sent.
 - Pod overhead (`overhead_cpu_millis`, `overhead_mem_bytes`, Kubernetes
   RuntimeClass overhead such as the Kata VMM and shim) is priced at the same

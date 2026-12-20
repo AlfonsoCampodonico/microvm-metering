@@ -100,12 +100,13 @@ Building aws-lc-rs needs a C compiler (and CMake on some targets).
 
 | Prometheus | OpenTelemetry | Unit | Extra labels |
 | --- | --- | --- | --- |
-| `mvmeter_cost_total` | `mvmeter.cost` | currency | `currency`, `component` (compute, memory, storage, egress, overhead) |
+| `mvmeter_cost_total` | `mvmeter.cost` | currency | `currency`, `component` (compute, memory, storage, egress, overhead, snapshot) |
 | `mvmeter_idle_compute_cost_total` | `mvmeter.cost.idle_compute` | currency | `currency` |
 | `mvmeter_sandbox_seconds_total` | `mvmeter.sandbox.time` | s | |
 | `mvmeter_cpu_allocated_seconds_total` | `mvmeter.cpu.allocated` | s | |
 | `mvmeter_cpu_used_seconds_total` | `mvmeter.cpu.used` | s | |
 | `mvmeter_memory_allocated_gib_seconds_total` | `mvmeter.memory.allocated` | GiB·s | |
+| `mvmeter_snapshot_gb_seconds_total` | `mvmeter.snapshot.stored` | GB·s | |
 | `mvmeter_network_transmit_bytes_total` | `mvmeter.network.transmit` | bytes | |
 | `mvmeter_network_receive_bytes_total` | `mvmeter.network.receive` | bytes | |
 | `mvmeter_intervals_total` | `mvmeter.intervals` | intervals | |

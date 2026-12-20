@@ -78,7 +78,10 @@ the estimate.
   does not hide idle time. A real pause or snapshot ends the run, so time
   already paused is never counted again.
 - **Pause** saves the run's compute cost; **snapshot** also saves its memory
-  cost. Snapshot storage is not priced here.
+  cost, minus storing the snapshot for the time it would have been held, at
+  the price model's snapshot rate ([snapshots.md](snapshots.md#pricing)). The
+  snapshot is sized at the run's memory peak, or its whole allocation when
+  the peak is unknown. A saving never goes below zero.
 - Savings are the run's priced cost scaled by the saved share of its wall
   time, so the price model's rates, rounding and discounts carry over.
 - Not modelled: resume latency, guest warm-up after a resume, and pod
