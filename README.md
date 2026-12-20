@@ -8,8 +8,9 @@ task** that caused it. Think of it as OpenCost for short-lived, idle-heavy,
 VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 
 > **Status: M0 spike.** The host agent meters Firecracker microVMs from the
-> jailer's cgroup v2 tree and writes a local ledger; the CLI prices it. No
-> fleet aggregation or pause/snapshot tracking yet. The CLI can export
+> jailer's cgroup v2 tree and writes a local ledger; the CLI prices it, and
+> `mvmeter fleet` pulls every node into one store, allocates shared cost and
+> reconciles against the cloud bill ([docs/fleet.md](docs/fleet.md)). The CLI can export
 > Prometheus and OpenTelemetry metrics ([docs/metrics.md](docs/metrics.md)), and
 > CloudEvents for billing systems ([docs/cloudevents.md](docs/cloudevents.md)). See the
 > [roadmap](docs/roadmap.md).
@@ -131,7 +132,8 @@ See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 | `crates/mvmeter-agent` | Host agent: runtime adapters, cgroup readers, collector, ledger |
 | `crates/mvmeter-export` | Metric aggregation, Prometheus text, OTLP JSON and CloudEvents |
 | `crates/mvmeter-store` | Interval ledgers: JSON lines and SQLite |
-| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve`, `import` |
+| `crates/mvmeter-fleet` | Fleet aggregator: pull node ledgers, allocation policies, bill reconciliation |
+| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals`, `export`, `serve`, `import`, `fleet` |
 | `dashboards/` | Grafana dashboard for the Prometheus metrics |
 | `spec/` | Usage-interval JSON Schema, usable without the agent |
 | `docs/` | Problem, architecture, data model, roadmap |

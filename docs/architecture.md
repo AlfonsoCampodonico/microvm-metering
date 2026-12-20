@@ -101,12 +101,15 @@ allocated vCPUs, memory and tap device. Without one, the collector falls back
 to `cpu.max` and `memory.max`. Later: Firecracker MMDS and pod annotations.
 
 **Ledger.** JSON lines or SQLite on one node, picked by the `--ledger` path
-(see [ledger.md](ledger.md)); Postgres or ClickHouse for a fleet later. Cost records are always derived
-from intervals and can be rebuilt.
+(see [ledger.md](ledger.md)); the fleet store is the same schema. Cost
+records are always derived from intervals and can be rebuilt.
 
-**Aggregator (planned).** Central service that resolves sessions spanning many
-VMs, applies the rate card and allocation policies (VMM overhead, warm pools,
-idle capacity, snapshots).
+**Aggregator** (`mvmeter fleet`, crate `mvmeter-fleet`). Pulls every node's
+ledger from `mvmeter serve` with a `seq` cursor into one fleet store,
+deduplicated by `interval_id`, and records each node's capacity and uptime.
+On top of that it prices a window at cost, spreads VMM overhead, warm pools
+and idle node capacity over owners by policy, and reconciles node capacity
+against the cloud bill. See [fleet.md](fleet.md).
 
 **Exporters.** The `mvmeter` CLI: Prometheus and OTLP metrics
 ([metrics.md](metrics.md)) and one CloudEvent per interval for billing

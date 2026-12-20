@@ -33,6 +33,8 @@ reads only the window), `(sandbox_id, start_ms)` and `session`.
   replays and re-imports never double count.
 - `seq` only grows. `mvmeter serve` remembers the last `seq` it read and asks
   only for newer rows on each scrape.
+- A `meta` table holds a random `ledger_id`, created with the file. The
+  fleet aggregator keys its cursors by it ([fleet.md](fleet.md)).
 - `PRAGMA user_version` holds the schema version. A build refuses a ledger
   written by a newer schema instead of misreading it.
 - `synchronous=NORMAL`: committed intervals survive a process crash; a power

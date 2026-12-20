@@ -30,6 +30,12 @@ Each milestone ends with something you can demo.
    - Done: CloudEvents export (`export --format cloudevents`, batch push
      with `--events-endpoint`, `--events-checkpoint` to send only new
      intervals, OpenMeter-ready; docs/cloudevents.md).
+   - Done: fleet aggregator (`mvmeter fleet pull | cost | reconcile | nodes`,
+     crate `mvmeter-fleet`): pull over HTTPS with a `seq` cursor, dedupe by
+     `interval_id`, node capacity and uptime, allocation policies for VMM
+     overhead, warm pools and idle capacity, and a reconciliation report
+     that exits non-zero outside tolerance ([fleet.md](fleet.md)).
+   - Next: run `fleet reconcile` on a real cluster for a billing month.
    - Exit: the cluster total matches the cloud bill within 5%.
 4. **M3: Kubernetes and Kata.** RuntimeClass-aware adapter, pod-overhead
    accounting, identity from pod labels and annotations.
