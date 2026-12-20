@@ -67,7 +67,7 @@
     "flags": {
       "type": "array",
       "description": "Data-quality markers.",
-      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "mem_peak_lifetime", "identity_missing"] }
+      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "agent_restart", "missed_stop", "mem_peak_lifetime", "identity_missing", "vmm_exited", "snapshot_size_unknown"] }
     }
   }
 }

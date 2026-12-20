@@ -108,8 +108,8 @@ fn is_zero(n: &u64) -> bool {
 
 /// One sandbox, in one state, between two lifecycle events.
 ///
-/// Timestamps are Unix epoch milliseconds to keep the core dependency-free;
-/// the wire format (see `spec/usage-interval.schema.json`) uses RFC 3339.
+/// Timestamps are Unix epoch milliseconds, in memory and on the wire (see
+/// `spec/usage-interval.schema.json`). CloudEvents add RFC 3339 copies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageInterval {
     pub interval_id: String,

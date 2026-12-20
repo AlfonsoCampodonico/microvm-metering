@@ -61,6 +61,10 @@ cases are kept, not dropped, and flagged:
 | `agent_shutdown` | Interval closed because the agent stopped |
 | `agent_restart` | The time the agent was down, metered from the checkpoint; memory peaks are not known for it |
 | `missed_stop` | With `agent_restart`: the sandbox stopped while the agent was down; CPU is complete, wall time is not |
+| `mem_peak_lifetime` | The cgroup's `memory.peak` could not be reset, so the peak covers the sandbox's whole life, not just this interval |
+| `identity_missing` | Kata: the pod carries no tenant annotation or label |
+| `vmm_exited` | A snapshot-only interval: the VMM is gone and only snapshot storage is metered (see [snapshots](snapshots.md)) |
+| `snapshot_size_unknown` | A `snapshotted` interval with no known size, so storage is unpriced |
 
 ### Stop and restart
 
