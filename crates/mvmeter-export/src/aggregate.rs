@@ -150,7 +150,7 @@ impl Point {
         }
         self.net_tx_bytes += r.net_tx_bytes;
         self.net_rx_bytes += r.net_rx_bytes;
-        self.snapshot_gb_secs += r.snapshot_bytes as f64 / 1e9 * secs;
+        self.snapshot_gb_secs += (r.snapshot_bytes + r.snapshot_object_bytes) as f64 / 1e9 * secs;
         self.add_cost(c, 1.0);
     }
 
@@ -408,6 +408,7 @@ pub(crate) mod tests {
             gb_month_stored: 0.0,
             gb_egress: 0.0,
             snapshot_gb_month: None,
+            object_gb_month: None,
         });
         let cs = model.price_all(&is);
         (is, cs)
@@ -454,6 +455,7 @@ pub(crate) mod tests {
             gb_month_stored: 0.0,
             gb_egress: 0.0,
             snapshot_gb_month: None,
+            object_gb_month: None,
         });
         model.billing.minimum_secs = 60;
         let dims = [Dimension::Tenant, Dimension::State];

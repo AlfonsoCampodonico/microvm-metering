@@ -16,6 +16,10 @@ pub struct RateCard {
     /// `gb_month_stored`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_gb_month: Option<f64>,
+    /// Price of snapshots kept in object storage (e.g. S3) per GB-month.
+    /// Defaults to `snapshot_gb_month`, then `gb_month_stored`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_gb_month: Option<f64>,
 }
 
 impl RateCard {
@@ -35,9 +39,18 @@ impl RateCard {
         bytes as f64 / 1e9 * secs / SECS_PER_MONTH * self.gb_month_stored
     }
 
-    /// Cost of holding `bytes` of snapshots for `secs` seconds.
+    /// Cost of holding `bytes` of snapshots on the node for `secs` seconds.
     pub fn snapshot_cost(&self, bytes: u64, secs: f64) -> f64 {
         let rate = self.snapshot_gb_month.unwrap_or(self.gb_month_stored);
+        bytes as f64 / 1e9 * secs / SECS_PER_MONTH * rate
+    }
+
+    /// Cost of holding `bytes` of snapshots in object storage for `secs`.
+    pub fn snapshot_object_cost(&self, bytes: u64, secs: f64) -> f64 {
+        let rate = self
+            .object_gb_month
+            .or(self.snapshot_gb_month)
+            .unwrap_or(self.gb_month_stored);
         bytes as f64 / 1e9 * secs / SECS_PER_MONTH * rate
     }
 
@@ -58,6 +71,7 @@ impl Default for RateCard {
             gb_month_stored: 0.08,
             gb_egress: 0.09,
             snapshot_gb_month: None,
+            object_gb_month: None,
         }
     }
 }

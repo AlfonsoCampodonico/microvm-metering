@@ -282,6 +282,7 @@ mod tests {
             gb_month_stored: 0.0,
             gb_egress: 0.0,
             snapshot_gb_month: None,
+            object_gb_month: None,
         };
         ivs.iter().map(|i| CostRecord::price(i, &r)).collect()
     }
@@ -336,6 +337,7 @@ mod tests {
             gb_month_stored: 0.0,
             gb_egress: 0.0,
             snapshot_gb_month: Some(0.1 * 30.0 * 86_400.0),
+            object_gb_month: None,
         });
         let e = &estimate_priced(&ivs, &costs, &snap, &m)[0];
         assert!((e.saved.1 - 69.0 * 1.45).abs() < 1e-9, "{e:?}");

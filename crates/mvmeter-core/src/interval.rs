@@ -83,13 +83,18 @@ pub struct Resources {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub overhead_mem_bytes: u64,
 
-    /// Snapshot storage held for this sandbox during the interval (memory
-    /// file, VM state, disk diffs), in bytes actually allocated on disk.
-    /// Held from the `snapshot` event until the snapshot is restored,
-    /// discarded or deleted, whatever state the sandbox is in, and after its
-    /// VMM has exited. Priced per GB-month as the `snapshot` cost component.
+    /// Snapshot storage held on the node during the interval (memory file,
+    /// VM state, disk diffs), in bytes actually allocated on disk. Held from
+    /// the `snapshot` event until the snapshot is restored, discarded or
+    /// deleted, whatever state the sandbox is in, and after its VMM has
+    /// exited. Priced per GB-month as the `snapshot` cost component.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub snapshot_bytes: u64,
+    /// Snapshot storage held in object storage (e.g. S3) during the
+    /// interval, as the orchestrator reported it. Counted on top of
+    /// `snapshot_bytes`: a snapshot can be on the node and uploaded at once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub snapshot_object_bytes: u64,
 
     /// When, within a running interval, the sandbox sat idle, from the
     /// agent's idle sampler. Absent when sampling was off or not possible.

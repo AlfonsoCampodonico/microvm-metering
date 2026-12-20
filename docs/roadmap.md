@@ -70,7 +70,8 @@ still open.
      the metrics and CloudEvents. The agent measures it (allocated bytes of
      the snapshot's paths, or a reported size) and keeps metering it after
      the VMM exits, until restore, `discard` or deletion, across agent
-     restarts; `snapshot=` what-if charges for it
+     restarts; S3 copies reported as `snapshot_object_bytes` at their own
+     rate; checkpoints with no VM; `snapshot=` what-if charges for it
      ([snapshots.md](snapshots.md)).
    - To do: carrying a session across a restore into a new VMM under a new
      sandbox ID or on another node.

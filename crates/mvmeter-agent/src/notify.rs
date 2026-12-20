@@ -18,9 +18,12 @@
 //!
 //! A `snapshot` line should say where the snapshot is, so its storage is
 //! metered until it is restored or deleted (see [`crate::snapshot`]):
-//! `snapshot_paths` (files or directories the agent can stat) or, for a
-//! snapshot the agent cannot see, `snapshot_bytes`. `discard` says a
-//! snapshot is gone when the agent cannot tell on its own.
+//! `snapshot_paths` (files or directories on the node) and/or
+//! `snapshot_object_bytes` (what the sandbox's snapshots take in object
+//! storage such as S3; send another `snapshot` line when that changes, e.g.
+//! after an upload, and 0 once the uploaded copy is deleted). A sandbox ID
+//! with nothing running (a checkpoint kept to fork from) is metered on its
+//! own. `discard` says all of a snapshot is gone.
 //!
 //! Start and stop normally come from the cgroup watcher; send them here only
 //! for runtimes the agent cannot watch.
@@ -62,9 +65,10 @@ pub struct Notification {
     /// On `snapshot`: files or directories the snapshot was written to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshot_paths: Vec<PathBuf>,
-    /// On `snapshot`: its size, when the agent cannot stat it.
+    /// On `snapshot`: bytes the sandbox's snapshots take in object storage
+    /// now (replaces the last report; 0 = the uploaded copy is gone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_bytes: Option<u64>,
+    pub snapshot_object_bytes: Option<u64>,
 }
 
 pub fn parse_kind(s: &str) -> Option<LifecycleKind> {
@@ -113,10 +117,10 @@ impl Router {
         let kind = parse_kind(&n.event).ok_or_else(|| format!("unknown event {:?}", n.event))?;
         let snapshot = SnapshotRef {
             paths: n.snapshot_paths,
-            bytes: n.snapshot_bytes,
+            bytes: n.snapshot_object_bytes,
         };
         if !snapshot.is_empty() && kind != LifecycleKind::Snapshot {
-            return Err("snapshot_paths and snapshot_bytes go with a snapshot event".into());
+            return Err("snapshot_paths and snapshot_object_bytes go with a snapshot event".into());
         }
         if snapshot.paths.iter().any(|p| !p.is_absolute()) {
             return Err("snapshot_paths must be absolute".into());
@@ -254,7 +258,7 @@ mod tests {
         let (_, ev) = router()
             .route(
                 r#"{"sandbox_id":"a","event":"snapshot",
-                    "snapshot_paths":["/srv/snap/a"],"snapshot_bytes":10}"#,
+                    "snapshot_paths":["/srv/snap/a"],"snapshot_object_bytes":10}"#,
             )
             .unwrap();
         let s = ev.snapshot.unwrap();
@@ -266,7 +270,7 @@ mod tests {
         assert_eq!(ev.kind, LifecycleKind::Discard);
         assert!(ev.snapshot.is_none());
         assert!(router()
-            .route(r#"{"sandbox_id":"a","event":"pause","snapshot_bytes":1}"#)
+            .route(r#"{"sandbox_id":"a","event":"pause","snapshot_object_bytes":1}"#)
             .is_err());
         assert!(router()
             .route(r#"{"sandbox_id":"a","event":"snapshot","snapshot_paths":["rel"]}"#)

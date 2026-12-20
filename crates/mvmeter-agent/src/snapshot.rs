@@ -8,15 +8,18 @@
 //! interval while it lasts, including a `snapshotted` interval that stays
 //! open after the VMM is gone.
 //!
-//! Size comes from either:
+//! A snapshot has up to two parts, priced apart:
 //!
-//! - **paths** (files or directories) the agent can stat. It counts bytes
-//!   allocated on disk (`st_blocks`), not apparent size, so a sparse
-//!   Firecracker memory file or diff snapshot costs what it really takes.
-//!   The hold ends by itself once every path is gone.
-//! - **bytes** given by the orchestrator, for snapshots the agent cannot
-//!   see (object storage, another host). Such a hold ends on `discard`, or
-//!   when a new VMM starts or restores under the same sandbox ID.
+//! - **On the node**: paths (files or directories) the agent can stat. It
+//!   counts bytes allocated on disk (`st_blocks`), not apparent size, so a
+//!   sparse Firecracker memory file or diff snapshot costs what it really
+//!   takes. This part ends by itself once every path is gone.
+//! - **In object storage** (e.g. S3): a size the orchestrator reports, since
+//!   the agent cannot see it. It ends on `discard`, on a report of 0, or
+//!   when a new VMM starts or restores under the same sandbox ID (a restore
+//!   consumes the uploaded copy).
+//!
+//! The hold lasts while either part does.
 
 use std::{
     fs, io,
@@ -30,10 +33,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotRef {
-    /// Files or directories that make up the snapshot.
+    /// Files or directories on the node that make up the snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathBuf>,
-    /// Size, when the agent cannot read the paths itself.
+    /// Bytes the sandbox's snapshots now take in object storage. Replaces
+    /// the previous report; 0 says the uploaded copy is gone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
 }
@@ -48,46 +52,64 @@ impl SnapshotRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hold {
-    /// Paths to measure. Every snapshot of the sandbox adds its own.
+    /// Paths on the node still to measure. Every snapshot of the sandbox
+    /// adds its own; they are dropped once none of them exists.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathBuf>,
-    /// Size the orchestrator reported, if any. With paths, the larger of
-    /// the two counts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reported: Option<u64>,
-    /// Last size measured or reported.
+    /// Bytes on the node, as last measured.
     pub bytes: u64,
+    /// Bytes in object storage, as last reported.
+    pub object_bytes: u64,
 }
 
 impl Hold {
-    /// Fold in a new snapshot of the same sandbox (e.g. a diff snapshot on
-    /// top of a full one). Reported bytes replace the previous report: they
-    /// are the total the orchestrator holds for the sandbox now.
+    /// Fold in a new snapshot of the same sandbox (e.g. a diff on top of a
+    /// full one, or the report that it was uploaded).
     pub fn add(&mut self, r: &SnapshotRef) {
         for p in &r.paths {
             if !self.paths.contains(p) {
                 self.paths.push(p.clone());
             }
         }
-        if r.bytes.is_some() {
-            self.reported = r.bytes;
+        if let Some(b) = r.bytes {
+            self.object_bytes = b;
         }
     }
 
-    /// Whether the agent can tell on its own when the snapshot is gone.
+    /// Whether part of it is on the node, where the agent can tell on its
+    /// own when it is gone.
     pub fn watched(&self) -> bool {
         !self.paths.is_empty()
     }
 
-    /// Measure again. `None` means the snapshot is gone: every path has
-    /// been deleted (only possible for a watched hold).
-    pub fn refresh(&mut self) -> Option<u64> {
-        let measured = match self.watched() {
-            true => allocated_bytes(&self.paths)?,
-            false => 0,
-        };
-        self.bytes = measured.max(self.reported.unwrap_or(0));
-        Some(self.bytes)
+    /// Nothing held any more.
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.object_bytes == 0
+    }
+
+    /// What it holds now: (on the node, in object storage).
+    pub fn sizes(&self) -> (u64, u64) {
+        (self.bytes, self.object_bytes)
+    }
+
+    /// Measure the node part again; once none of its paths exists, the node
+    /// part is gone for good. Returns whether anything is still held.
+    pub fn refresh(&mut self) -> bool {
+        if self.watched() {
+            match allocated_bytes(&self.paths) {
+                Some(n) => self.bytes = n,
+                None => {
+                    self.paths.clear();
+                    self.bytes = 0;
+                }
+            }
+        }
+        !self.is_empty()
+    }
+
+    /// A restore or a new VMM consumed the uploaded copy.
+    pub fn release_object(&mut self) {
+        self.object_bytes = 0;
     }
 }
 
@@ -162,25 +184,36 @@ mod tests {
             bytes: None,
         });
         assert!(h.watched());
-        let n = h.refresh().unwrap();
-        assert!(n >= 110_000, "{n}");
+        assert!(h.refresh());
+        assert!(h.bytes >= 110_000, "{h:?}");
         fs::remove_dir_all(&snap).unwrap();
-        assert_eq!(h.refresh(), None);
+        assert!(!h.refresh());
+        assert!(h.is_empty());
     }
 
     #[test]
-    fn reported_bytes_hold_until_released_and_are_a_floor() {
+    fn node_and_object_parts_are_held_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("snap.mem");
+        fs::write(&mem, vec![1u8; 100_000]).unwrap();
         let mut h = Hold::default();
         h.add(&SnapshotRef {
-            paths: vec![],
-            bytes: Some(5_000),
+            paths: vec![mem.clone()],
+            bytes: None,
         });
-        assert!(!h.watched());
-        assert_eq!(h.refresh(), Some(5_000));
+        assert!(h.refresh());
+        // Uploaded later: a report on top of the files.
         h.add(&SnapshotRef {
             paths: vec![],
-            bytes: Some(7_000),
+            bytes: Some(40_000),
         });
-        assert_eq!(h.refresh(), Some(7_000));
+        assert_eq!(h.sizes().1, 40_000);
+        assert!(h.sizes().0 >= 100_000);
+        // The node copy is deleted; the uploaded one is still paid for.
+        fs::remove_file(&mem).unwrap();
+        assert!(h.refresh());
+        assert_eq!(h.sizes(), (0, 40_000));
+        h.release_object();
+        assert!(h.is_empty());
     }
 }

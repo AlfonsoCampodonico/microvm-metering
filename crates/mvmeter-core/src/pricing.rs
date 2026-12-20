@@ -280,6 +280,7 @@ mod tests {
             gb_month_stored: 0.0,
             gb_egress: 0.0,
             snapshot_gb_month: None,
+            object_gb_month: None,
         }
     }
 

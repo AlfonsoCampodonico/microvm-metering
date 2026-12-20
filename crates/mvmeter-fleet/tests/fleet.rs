@@ -48,6 +48,7 @@ fn model() -> PriceModel {
         gb_month_stored: 0.0,
         gb_egress: 0.0,
         snapshot_gb_month: None,
+        object_gb_month: None,
     })
 }
 
@@ -273,6 +274,7 @@ fn a_simulated_month_reconciles_within_five_percent() {
         gb_month_stored: 0.08,
         gb_egress: 0.09,
         snapshot_gb_month: None,
+        object_gb_month: None,
     };
     let model = PriceModel::from(card);
     let month = 30 * 24 * HOUR;

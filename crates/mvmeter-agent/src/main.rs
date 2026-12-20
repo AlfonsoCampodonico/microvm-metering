@@ -234,10 +234,11 @@ struct NotifyArgs {
     #[arg(long = "snapshot-path")]
     snapshot_paths: Vec<PathBuf>,
 
-    /// With `snapshot`: its size in bytes, when the agent cannot stat it
-    /// (held until `discard`, or a restore under the same ID).
+    /// With `snapshot`: bytes the sandbox's snapshots now take in object
+    /// storage such as S3 (0 once the uploaded copy is deleted). Held until
+    /// `discard`, or a start or restore under the same ID.
     #[arg(long)]
-    snapshot_bytes: Option<u64>,
+    object_bytes: Option<u64>,
 
     /// Runtime the sandbox belongs to.
     #[arg(long, default_value = "firecracker")]
@@ -276,7 +277,7 @@ fn notify_agent(a: NotifyArgs) -> anyhow::Result<()> {
             .into_iter()
             .map(|p| std::path::absolute(&p))
             .collect::<Result<_, _>>()?,
-        snapshot_bytes: a.snapshot_bytes,
+        snapshot_object_bytes: a.object_bytes,
     };
     notify::send(&a.socket, &n).with_context(|| format!("notifying {}", a.socket.display()))
 }

@@ -22,7 +22,7 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 | Runtimes | Firecracker (jailer cgroups), Cloud Hypervisor (`--event-monitor` files), Kata Containers pods on Kubernetes (`--runtimes kata`) | [architecture](docs/architecture.md), [kata](docs/kata.md) |
 | Lifecycle | Exact start/stop from cgroup `populated`; pause/resume from the cgroup freezer; Firecracker API pauses and snapshots via `mvmeter-agent notify` or the event socket | [architecture](docs/architecture.md) |
 | Collectors | CPU user/system/throttled, memory peak, swap, IO bytes and ops, OOM kills, tap bytes and packets, pod overhead | [collectors](docs/collectors.md) |
-| Snapshots | Snapshot storage held from `snapshot` until restore, `discard` or deletion, also after the VMM exits: allocated bytes of its paths, or a reported size | [snapshots](docs/snapshots.md) |
+| Snapshots | Snapshot storage held from `snapshot` until restore, `discard` or deletion, also after the VMM exits: allocated bytes of its files on the node, plus a reported size in object storage (S3), each at its own rate; checkpoints with no VM metered on their own | [snapshots](docs/snapshots.md) |
 | Idle sampler | Per-VM idle stretches sampled in the agent (`--idle-sample 1s`, `--idle-below 5`) | [collectors](docs/collectors.md#idle-sampler) |
 | Ledger | SQLite by default (`/var/lib/mvmeter/intervals.db`), JSON lines optional, `mvmeter import` between them | [ledger](docs/ledger.md) |
 | Shutdown | SIGTERM/SIGINT flush, plus a checkpoint so a restarted agent meters the gap (`agent_restart`, `missed_stop`) | [ledger](docs/ledger.md) |

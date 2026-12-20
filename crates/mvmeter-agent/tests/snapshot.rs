@@ -67,6 +67,7 @@ fn model() -> PriceModel {
         gb_month_stored: 0.0,
         gb_egress: 0.0,
         snapshot_gb_month: Some(30.0 * 86_400.0),
+        object_gb_month: None,
     })
 }
 
@@ -178,13 +179,13 @@ fn reported_size_is_held_until_discard() {
     assert!(!c.watching_snapshots(), "nothing to watch on disk");
     write(&cg, false, 0);
     let vmm = c.handle(&ev(LifecycleKind::Stop, 2_100, &cg)).unwrap();
-    assert_eq!(vmm.resources.snapshot_bytes, 5_000_000_000);
+    assert_eq!(vmm.resources.snapshot_object_bytes, 5_000_000_000);
     fs::remove_dir_all(&cg).unwrap();
 
     let held = c.handle(&ev(LifecycleKind::Discard, 9_000, &cg)).unwrap();
     assert_eq!((held.start_ms, held.end_ms), (2_100, 9_000));
     assert_eq!(held.state, SandboxState::Snapshotted);
-    assert_eq!(held.resources.snapshot_bytes, 5_000_000_000);
+    assert_eq!(held.resources.snapshot_object_bytes, 5_000_000_000);
     assert_eq!(c.open_count(), 0);
     let cost = model().price(&held, false);
     assert!((cost.snapshot - 5.0 * 6.9).abs() < 1e-9);
@@ -212,7 +213,7 @@ fn restore_releases_a_reported_snapshot() {
     write(&cg, true, 0);
     let held = c.handle(&ev(LifecycleKind::Start, 4_000, &cg)).unwrap();
     assert_eq!((held.start_ms, held.end_ms), (1_500, 4_000));
-    assert_eq!(held.resources.snapshot_bytes, 1_000);
+    assert_eq!(held.resources.snapshot_object_bytes, 1_000);
     write(&cg, false, 0);
     let run = c.handle(&ev(LifecycleKind::Stop, 5_000, &cg)).unwrap();
     assert_eq!(run.resources.snapshot_bytes, 0);
@@ -282,7 +283,7 @@ fn snapshot_is_metered_across_an_agent_restart() {
     let (closed, carried) = a.shutdown(5_000);
     assert_eq!(closed.len(), 1);
     assert_eq!((closed[0].start_ms, closed[0].end_ms), (1_500, 5_000));
-    assert_eq!(closed[0].resources.snapshot_bytes, 3_000);
+    assert_eq!(closed[0].resources.snapshot_object_bytes, 3_000);
     assert_eq!(carried.len(), 1);
     assert!(carried[0].vmm_exited);
     // Through the checkpoint file format.
@@ -294,14 +295,14 @@ fn snapshot_is_metered_across_an_agent_restart() {
     assert_eq!(gap.len(), 1);
     assert_eq!(gap[0].start_ms, 5_000);
     assert_eq!(gap[0].state, SandboxState::Snapshotted);
-    assert_eq!(gap[0].resources.snapshot_bytes, 3_000);
+    assert_eq!(gap[0].resources.snapshot_object_bytes, 3_000);
     assert!(gap[0].flags.contains(&"agent_restart".to_string()));
     assert_eq!(b.open_count(), 1, "still held: metering goes on");
     let end = b
         .handle(&ev(LifecycleKind::Discard, u64::MAX / 2, &cg))
         .unwrap();
     assert_eq!(end.start_ms, gap[0].end_ms);
-    assert_eq!(end.resources.snapshot_bytes, 3_000);
+    assert_eq!(end.resources.snapshot_object_bytes, 3_000);
 }
 
 #[test]
@@ -335,11 +336,165 @@ fn restore_while_the_agent_was_down_closes_the_carried_snapshot() {
         })
         .unwrap();
     assert_eq!((gap.start_ms, gap.end_ms), (5_000, 8_000));
-    assert_eq!(gap.resources.snapshot_bytes, 3_000);
+    assert_eq!(gap.resources.snapshot_object_bytes, 3_000);
     assert!(b.settle_carried().is_empty());
     write(&cg, false, 300_000);
     let run = b.handle(&ev(LifecycleKind::Stop, 9_000, &cg)).unwrap();
     assert_eq!(run.start_ms, 8_000);
     assert_eq!(run.state, SandboxState::Running);
-    assert_eq!(run.resources.snapshot_bytes, 0, "the restore consumed it");
+    assert_eq!(
+        run.resources.snapshot_object_bytes, 0,
+        "the restore consumed it"
+    );
+}
+
+/// The orchestrator in mind: hibernate writes `snap.mem` and `snap.state`
+/// beside the sandbox and kills Firecracker; ten minutes later the snapshot
+/// is uploaded to object storage too; a wake under the same ID deletes the
+/// files and the uploaded copy.
+#[test]
+fn hibernation_on_the_node_then_uploaded_then_woken() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    let run = root.path().join("runs/vm-1/snap");
+    fs::create_dir_all(&run).unwrap();
+    let files = vec![run.join("snap.mem"), run.join("snap.state")];
+    fs::write(&files[0], vec![3u8; 1_000_000]).unwrap();
+    fs::write(&files[1], vec![3u8; 20_000]).unwrap();
+
+    let mut c = collector(ids.path());
+    let mut out = Vec::new();
+    write(&cg, true, 0);
+    out.extend(c.handle(&ev(LifecycleKind::Start, 0, &cg)));
+    out.extend(c.handle(&ev(LifecycleKind::Pause, 1_000, &cg)));
+    out.extend(c.handle(&snap(
+        2_000,
+        &cg,
+        SnapshotRef {
+            paths: files.clone(),
+            bytes: None,
+        },
+    )));
+    write(&cg, false, 0);
+    out.extend(c.handle(&ev(LifecycleKind::Stop, 2_100, &cg)));
+    fs::remove_dir_all(&cg).unwrap();
+    // Uploaded after 600 s: 400 kB of new compressed chunks.
+    out.extend(c.handle(&snap(
+        602_100,
+        &cg,
+        SnapshotRef {
+            paths: vec![],
+            bytes: Some(400_000),
+        },
+    )));
+    // Woken under the same ID: the new VMM's start ends the uploaded copy,
+    // and the files go when the wake has loaded them.
+    write(&cg, true, 0);
+    out.extend(c.handle(&ev(LifecycleKind::Start, 900_000, &cg)));
+    for f in &files {
+        fs::remove_file(f).unwrap();
+    }
+    out.extend(c.check_snapshots(900_030));
+    assert!(!c.watching_snapshots());
+    write(&cg, false, 0);
+    out.extend(c.handle(&ev(LifecycleKind::Stop, 1_000_000, &cg)));
+    assert_eq!(c.open_count(), 0);
+
+    assert_continuous(&out);
+    let rows: Vec<_> = out
+        .iter()
+        .map(|i| {
+            (
+                i.state,
+                i.start_ms,
+                i.end_ms,
+                i.resources.snapshot_bytes > 0,
+                i.resources.snapshot_object_bytes,
+            )
+        })
+        .collect();
+    use SandboxState::*;
+    assert_eq!(
+        rows,
+        vec![
+            (Running, 0, 1_000, false, 0),
+            (Paused, 1_000, 2_000, false, 0),
+            (Snapshotted, 2_000, 2_100, true, 0),
+            (Snapshotted, 2_100, 602_100, true, 0),
+            (Snapshotted, 602_100, 900_000, true, 400_000),
+            (Running, 900_000, 900_030, true, 0),
+            (Running, 900_030, 1_000_000, false, 0),
+        ]
+    );
+}
+
+#[test]
+fn a_checkpoint_with_no_vm_is_metered_on_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = tempfile::tempdir().unwrap();
+    fs::write(ids.path().join("ckpt-7.json"), r#"{"tenant":"acme"}"#).unwrap();
+    let dir = root.path().join("checkpoints/ckpt-7");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("snap.mem"), vec![1u8; 50_000]).unwrap();
+    let mut c = collector(ids.path());
+    let at = |kind, at_ms, r: Option<SnapshotRef>| LifecycleEvent {
+        sandbox_id: "ckpt-7".into(),
+        snapshot: r,
+        ..ev(kind, at_ms, &root.path().join("none"))
+    };
+    assert!(c
+        .handle(&at(
+            LifecycleKind::Snapshot,
+            1_000,
+            Some(SnapshotRef {
+                paths: vec![dir.clone()],
+                bytes: None
+            })
+        ))
+        .is_none());
+    assert_eq!(c.open_count(), 1);
+    // Uploaded; later deleted everywhere when its retention runs out.
+    let local = c
+        .handle(&at(
+            LifecycleKind::Snapshot,
+            5_000,
+            Some(SnapshotRef {
+                paths: vec![],
+                bytes: Some(20_000),
+            }),
+        ))
+        .unwrap();
+    assert_eq!((local.start_ms, local.end_ms), (1_000, 5_000));
+    assert_eq!(local.identity.tenant.as_deref(), Some("acme"));
+    assert_eq!(local.resources.snapshot_object_bytes, 0);
+    let both = c.handle(&at(LifecycleKind::Discard, 9_000, None)).unwrap();
+    assert_eq!((both.start_ms, both.end_ms), (5_000, 9_000));
+    assert_eq!(both.resources.snapshot_object_bytes, 20_000);
+    assert!(both.resources.snapshot_bytes >= 50_000);
+    assert_eq!(c.open_count(), 0);
+}
+
+#[test]
+fn object_storage_is_priced_at_its_own_rate() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    let mut c = collector(ids.path());
+    write(&cg, true, 0);
+    c.handle(&ev(LifecycleKind::Start, 0, &cg));
+    c.handle(&snap(
+        0,
+        &cg,
+        SnapshotRef {
+            paths: vec![],
+            bytes: Some(1_000_000_000),
+        },
+    ));
+    write(&cg, false, 0);
+    c.handle(&ev(LifecycleKind::Stop, 0, &cg));
+    let held = c.handle(&ev(LifecycleKind::Discard, 10_000, &cg)).unwrap();
+    let mut m = model();
+    m.default.object_gb_month = Some(0.5 * 30.0 * 86_400.0); // $0.5 per GB-second
+    assert!((m.price(&held, false).snapshot - 5.0).abs() < 1e-9);
 }

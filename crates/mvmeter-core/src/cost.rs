@@ -82,7 +82,8 @@ impl CostRecord {
             storage: rates.storage_cost(r.disk_bytes, secs),
             idle_compute: compute * (1.0 - interval.active_ratio()),
             overhead: overhead_cpu + overhead_mem,
-            snapshot: rates.snapshot_cost(r.snapshot_bytes, secs),
+            snapshot: rates.snapshot_cost(r.snapshot_bytes, secs)
+                + rates.snapshot_object_cost(r.snapshot_object_bytes, secs),
         }
     }
 }
@@ -147,6 +148,7 @@ mod tests {
             gb_month_stored: 0.0,
             gb_egress: 0.0,
             snapshot_gb_month: None,
+            object_gb_month: None,
         }
     }
 
@@ -233,5 +235,13 @@ mod tests {
         // Its own rate, when snapshots live on another tier.
         r.snapshot_gb_month = Some(0.02);
         assert!((CostRecord::price(&i, &r).snapshot - 0.02).abs() < 1e-9);
+
+        // On the node and uploaded at once: both are paid, each at its rate.
+        i.resources.snapshot_object_bytes = 1_000_000_000;
+        r.object_gb_month = Some(0.046);
+        assert!((CostRecord::price(&i, &r).snapshot - (0.02 + 0.023)).abs() < 1e-9);
+        // Without an object rate, the snapshot rate applies.
+        r.object_gb_month = None;
+        assert!((CostRecord::price(&i, &r).snapshot - (0.02 + 0.01)).abs() < 1e-9);
     }
 }

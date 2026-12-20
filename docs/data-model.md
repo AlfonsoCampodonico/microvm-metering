@@ -62,9 +62,11 @@ Where each resource comes from, and its caveats, is in
 - `snapshotted`: pays for neither vCPUs nor memory.
 - Disk (`disk_bytes`: rootfs, overlay, snapshot) is priced per GB-month in
   every state, with a month counted as 30 days.
-- Snapshot storage (`snapshot_bytes`) is priced per GB-month in every state,
-  as its own `snapshot` component, at `snapshot_gb_month` (default
-  `gb_month_stored`). It is held from the snapshot until it is restored,
+- Snapshot storage is priced per GB-month in every state, as its own
+  `snapshot` component: `snapshot_bytes` (on the node) at
+  `snapshot_gb_month` (default `gb_month_stored`), `snapshot_object_bytes`
+  (object storage such as S3) at `object_gb_month` (default the snapshot
+  rate). It is held from the snapshot until it is restored,
   discarded or deleted, also after the VMM exits; see
   [snapshots.md](snapshots.md).
 - Egress is priced per GB the guest sent.

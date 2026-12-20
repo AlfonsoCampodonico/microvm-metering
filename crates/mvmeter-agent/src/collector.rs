@@ -92,8 +92,11 @@ struct Open {
     flags: Vec<String>,
     /// Idle sampler state, for running intervals with known vCPUs.
     idle: Option<IdleTracker>,
-    /// Largest snapshot size seen while the interval was open.
+    /// Largest snapshot size on the node seen while the interval was open.
     snapshot_bytes: u64,
+    /// Snapshot size in object storage when the interval opened (a change
+    /// opens a new interval).
+    snapshot_object_bytes: u64,
     /// The VMM is gone; the interval only meters snapshot storage, and
     /// there are no counters to read at close.
     vmm_exited: bool,
@@ -336,16 +339,35 @@ impl Collector {
                 self.transition(ev, SandboxState::Running)
             }
             Snapshot => {
-                let grew = self.take_snapshot(ev);
-                let same = self
-                    .open
-                    .get(&ev.sandbox_id)
-                    .is_some_and(|o| o.state == SandboxState::Snapshotted);
-                match same && grew {
-                    // Another snapshot while snapshotted (e.g. a diff):
-                    // start a new interval at the new size.
-                    true => self.rollover(&ev.sandbox_id, ev.at_ms),
-                    false => self.transition(ev, SandboxState::Snapshotted),
+                let changed = self.take_snapshot(ev);
+                let id = &ev.sandbox_id;
+                match self.open.get(id).map(|o| o.state) {
+                    // Nothing running under this ID: a snapshot of its own
+                    // (e.g. a checkpoint kept to fork from), or one reported
+                    // after its VMM was gone. Metered on its own.
+                    None => {
+                        if self.holds.contains_key(id) {
+                            let sidecar = Sidecar::load(self.identity_dir.as_deref(), id);
+                            let identity = Identity {
+                                tenant: sidecar.tenant,
+                                session: sidecar.session,
+                                task: sidecar.task,
+                                labels: sidecar.labels,
+                            };
+                            self.open_snapshot_only(id, ev.at_ms, identity, &ev.cgroup_path);
+                        }
+                        None
+                    }
+                    // Another snapshot while snapshotted (a diff, an upload,
+                    // a deleted copy): a new interval at the new size.
+                    Some(SandboxState::Snapshotted) if changed => {
+                        let closed = self.rollover(id, ev.at_ms);
+                        if self.holds.get(id).is_some_and(Hold::is_empty) {
+                            self.holds.remove(id);
+                        }
+                        closed
+                    }
+                    _ => self.transition(ev, SandboxState::Snapshotted),
                 }
             }
             Stop => {
@@ -353,7 +375,11 @@ impl Collector {
                 self.nets.remove(&ev.sandbox_id);
                 self.tap_search.remove(&ev.sandbox_id);
                 if let Some(i) = &closed {
-                    if self.holds.contains_key(&ev.sandbox_id) {
+                    if self
+                        .holds
+                        .get(&ev.sandbox_id)
+                        .is_some_and(|h| !h.is_empty())
+                    {
                         // The VMM is gone but its snapshot is not.
                         self.open_snapshot_only(
                             &ev.sandbox_id,
@@ -366,6 +392,7 @@ impl Collector {
                 closed
             }
             Discard => {
+                // All of it, on the node and in object storage.
                 let held = self.holds.remove(&ev.sandbox_id).is_some();
                 match self.open.get(&ev.sandbox_id) {
                     Some(o) if o.vmm_exited => self.close(ev),
@@ -377,8 +404,8 @@ impl Collector {
     }
 
     /// Record the snapshot `ev` reports (event fields plus the sidecar's
-    /// `snapshot_paths`). Returns whether the sandbox now holds more
-    /// snapshot storage than its open interval was opened with.
+    /// `snapshot_paths`). Returns whether the sandbox now holds a different
+    /// amount of snapshot storage than its open interval was opened with.
     fn take_snapshot(&mut self, ev: &LifecycleEvent) -> bool {
         let mut r = ev.snapshot.clone().unwrap_or_default();
         let sidecar = Sidecar::load(self.identity_dir.as_deref(), &ev.sandbox_id);
@@ -388,24 +415,31 @@ impl Collector {
         }
         let h = self.holds.entry(ev.sandbox_id.clone()).or_default();
         h.add(&r);
-        let bytes = h.refresh().unwrap_or(h.bytes);
+        h.refresh();
+        let sizes = h.sizes();
+        if h.is_empty() && !self.open.contains_key(&ev.sandbox_id) {
+            self.holds.remove(&ev.sandbox_id);
+        }
         self.open
             .get(&ev.sandbox_id)
-            .is_some_and(|o| bytes > o.snapshot_bytes)
+            .is_some_and(|o| sizes != (o.snapshot_bytes, o.snapshot_object_bytes))
     }
 
-    /// A restore or a new VMM consumes a snapshot the agent cannot watch.
-    /// One it can watch is held until its files are deleted.
+    /// A restore or a new VMM consumes the uploaded copy of a snapshot.
+    /// Files on the node are held until they are deleted.
     fn release_unwatched(&mut self, id: &str) {
-        if self.holds.get(id).is_some_and(|h| !h.watched()) {
-            self.holds.remove(id);
+        if let Some(h) = self.holds.get_mut(id) {
+            h.release_object();
+            if h.is_empty() {
+                self.holds.remove(id);
+            }
         }
     }
 
     /// Open an interval that meters only the snapshot of a sandbox whose
     /// VMM has exited.
     fn open_snapshot_only(&mut self, id: &str, at_ms: u64, identity: Identity, cgroup: &Path) {
-        let bytes = self.holds.get(id).map_or(0, |h| h.bytes);
+        let (bytes, object_bytes) = self.holds.get(id).map_or((0, 0), Hold::sizes);
         self.open.insert(
             id.to_string(),
             Open {
@@ -427,6 +461,7 @@ impl Collector {
                 flags: vec!["vmm_exited".into()],
                 idle: None,
                 snapshot_bytes: bytes,
+                snapshot_object_bytes: object_bytes,
                 vmm_exited: true,
             },
         );
@@ -450,7 +485,7 @@ impl Collector {
         };
         let closed = self.close(&ev);
         match exited {
-            true if self.holds.contains_key(id) => {
+            true if self.holds.get(id).is_some_and(|h| !h.is_empty()) => {
                 self.open_snapshot_only(id, at_ms, identity, &cgroup)
             }
             true => {}
@@ -465,9 +500,10 @@ impl Collector {
         self.holds.values().any(Hold::watched)
     }
 
-    /// Measure watched snapshots again. One whose files are all gone stops
-    /// counting now: an interval that metered only the snapshot closes, and
-    /// a live sandbox's interval rolls over to one without it. Call it every
+    /// Measure watched snapshots again. Once a snapshot's files are all
+    /// gone they stop counting: the open interval rolls over to one without
+    /// them, or closes if it metered only the snapshot and nothing of it is
+    /// left in object storage. Call it every
     /// few seconds to a minute; deletion is seen that late at most.
     pub fn check_snapshots(&mut self, now_ms: u64) -> Vec<UsageInterval> {
         let mut ids: Vec<String> = self
@@ -480,17 +516,20 @@ impl Collector {
         let mut out = Vec::new();
         for id in ids {
             let h = self.holds.get_mut(&id).expect("listed");
-            match h.refresh() {
-                Some(bytes) => {
-                    if let Some(o) = self.open.get_mut(&id) {
-                        o.snapshot_bytes = o.snapshot_bytes.max(bytes);
-                    }
+            let alive = h.refresh();
+            let (bytes, watched) = (h.bytes, h.watched());
+            if watched {
+                if let Some(o) = self.open.get_mut(&id) {
+                    o.snapshot_bytes = o.snapshot_bytes.max(bytes);
                 }
-                None => {
-                    self.holds.remove(&id);
-                    out.extend(self.rollover(&id, now_ms));
-                }
+                continue;
             }
+            // The files on the node are gone: from now on only what is in
+            // object storage (if anything) is paid for.
+            if !alive {
+                self.holds.remove(&id);
+            }
+            out.extend(self.rollover(&id, now_ms));
         }
         out
     }
@@ -588,7 +627,7 @@ impl Collector {
                 let identity = self.carried[&id].identity.clone();
                 let cgroup = self.carried[&id].cgroup.clone();
                 out.extend(self.carried_snapshot_gap(&id, now));
-                let alive = self.holds.get_mut(&id).map(|h| h.refresh().is_some());
+                let alive = self.holds.get_mut(&id).map(Hold::refresh);
                 match alive {
                     Some(true) => self.open_snapshot_only(&id, now, identity, &cgroup),
                     _ => {
@@ -634,7 +673,8 @@ impl Collector {
 
     fn gap_interval(&mut self, c: Carried, end: Sample, end_ms: u64, flag: &str) -> UsageInterval {
         let b = Sample::from_counters(&c.counters);
-        let snapshot_bytes = c.snapshot.as_ref().map_or(0, |h| h.bytes);
+        let (snapshot_bytes, snapshot_object_bytes) =
+            c.snapshot.as_ref().map_or((0, 0), Hold::sizes);
         let mut flags = vec![flag.to_string()];
         if c.vmm_exited {
             flags.push("vmm_exited".into());
@@ -656,6 +696,7 @@ impl Collector {
                 overhead_cpu_millis: c.overhead_cpu_millis,
                 overhead_mem_bytes: c.overhead_mem_bytes,
                 snapshot_bytes,
+                snapshot_object_bytes,
                 ..deltas(&b, &end)
             },
             flags,
@@ -728,8 +769,9 @@ impl Collector {
         if ev.missed_start {
             flags.push("missed_start".into());
         }
-        let snapshot_bytes = self.holds.get(&ev.sandbox_id).map_or(0, |h| h.bytes);
-        if state == SandboxState::Snapshotted && snapshot_bytes == 0 {
+        let (snapshot_bytes, snapshot_object_bytes) =
+            self.holds.get(&ev.sandbox_id).map_or((0, 0), Hold::sizes);
+        if state == SandboxState::Snapshotted && snapshot_bytes + snapshot_object_bytes == 0 {
             // Nobody said where the snapshot is or how big: unpriced.
             flags.push("snapshot_size_unknown".into());
         }
@@ -775,6 +817,7 @@ impl Collector {
                 flags,
                 idle,
                 snapshot_bytes,
+                snapshot_object_bytes,
                 vmm_exited: false,
             },
         );
@@ -845,7 +888,8 @@ impl Collector {
             snapshot: self.holds.get(&ev.sandbox_id).cloned(),
             vmm_exited: open.vmm_exited,
         });
-        let snapshot_bytes = open.snapshot_bytes;
+        let (snapshot_bytes, snapshot_object_bytes) =
+            (open.snapshot_bytes, open.snapshot_object_bytes);
         self.seq += 1;
         let interval = UsageInterval {
             interval_id: format!("{}-{}-{}", ev.sandbox_id, open.start_ms, self.seq),
@@ -865,6 +909,7 @@ impl Collector {
                 overhead_mem_bytes: open.overhead_mem_bytes,
                 idle,
                 snapshot_bytes,
+                snapshot_object_bytes,
                 ..deltas(&open.base, &end)
             },
             flags: open.flags,

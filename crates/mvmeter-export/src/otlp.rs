@@ -90,7 +90,7 @@ pub(crate) const METRICS: &[MetricDef] = &[
         prom_name: "snapshot_gb_seconds_total",
         otel_name: "mvmeter.snapshot.stored",
         unit: "GBy.s",
-        help: "GB-seconds of snapshot storage held (1 GB = 10^9 bytes).",
+        help: "GB-seconds of snapshot storage held, on nodes and in object storage (1 GB = 10^9 bytes).",
         is_cost: false,
         is_int: false,
         values: |p| vec![(None, p.snapshot_gb_secs)],

@@ -35,27 +35,65 @@ A Firecracker memory file is as large as guest memory but sparse; a diff
 snapshot even more so. Each snapshot of the same sandbox adds its paths, so
 a full snapshot followed by diffs is counted as the sum.
 
-For a snapshot the agent cannot stat (uploaded to object storage, kept on
-another host), report its size instead:
+## Object storage (S3)
+
+The agent cannot see a snapshot once it is in object storage, so the
+orchestrator reports what the sandbox's snapshots take there. It is held
+apart from the files on the node, priced at its own rate, and both count
+while both exist (a snapshot is often still on the node after it was
+uploaded):
 
 ```bash
-sudo mvmeter-agent notify vm1 snapshot --snapshot-bytes 1073741824
+# Uploaded: 412 MB of new compressed chunks in the bucket.
+sudo mvmeter-agent notify vm1 snapshot --object-bytes 412000000
+# The uploaded copy was deleted, the files on the node were not.
+sudo mvmeter-agent notify vm1 snapshot --object-bytes 0
 ```
+
+On the socket the field is `snapshot_object_bytes`. Each report replaces
+the last one, so send the total for the sandbox, not the increment. If the
+store deduplicates chunks across snapshots, report the chunks this
+snapshot's manifest references: a chunk shared by two snapshots is then
+counted for both, which errs on the side of the snapshot's owner paying.
 
 ## When it stops counting
 
-| Snapshot given as | Stops counting when |
+| Part | Stops counting when |
 | --- | --- |
-| paths | every path is gone (checked every 30 s), or a `discard` event |
-| bytes | a `discard` event, or a new VMM starts or restores under the same sandbox ID |
+| files on the node | every path is gone (checked every 30 s), or `discard` |
+| object storage | a report of 0, `discard`, or a new VMM starting or restoring under the same sandbox ID |
 
 ```bash
-sudo mvmeter-agent notify vm1 discard
+sudo mvmeter-agent notify vm1 discard   # all of it, everywhere
 ```
 
 A restored VM keeps paying for snapshot files that are still on disk, since
 they still take space. Delete them, or send `discard`, once the restore no
 longer needs them.
+
+## Snapshots with no VM
+
+A `snapshot` event for a sandbox ID with nothing running opens a
+snapshot-only interval for it. That is how to meter a checkpoint kept to
+fork new sandboxes from: give it an ID of its own, a sidecar
+(`<id>.json`) with its tenant, and send `snapshot` when it is taken and
+`discard` when its retention runs out. Forks are new sandboxes and are
+metered as such.
+
+## A hibernating orchestrator, end to end
+
+An orchestrator that hibernates idle sandboxes, uploads hibernations that
+stay asleep for ten minutes, and wakes them under the same ID:
+
+| Step | What it sends | Effect |
+| --- | --- | --- |
+| pause, write `snap.mem` + `snap.state`, kill the VMM | `pause`, then `snapshot` with both files as paths | interval closes; the snapshot is metered on its own (`vmm_exited`) |
+| upload after 10 minutes | `snapshot --object-bytes N` | new interval: node files + N bytes in object storage |
+| wake: new VMM under the same ID, files deleted after the load | nothing extra (the new VMM's start) | object copy ends at the start; node files end when deleted |
+| node lost, hibernation brought back on another node under the same ID | `snapshot` with the downloaded files and `--object-bytes N`, to the new node's agent | the new node meters it from there |
+
+Pass the two snapshot files, not the directory that holds them, when that
+directory also keeps disks the woken VM goes on using.
 
 ## What the ledger shows
 
@@ -79,19 +117,25 @@ VMM killed at 10:01:05 and is restored (new VMM, same ID) at 11:00:
 - An agent restart does not lose a held snapshot: it is in the checkpoint,
   and the time the agent was down is metered (`agent_restart`).
 
-Restoring under a **new** sandbox ID (or on another node) is not joined to
-the old one by the agent. Put the same `session` on both and
-`mvmeter cost --by session` adds them up.
+Restoring under a **new** sandbox ID is not joined to the old one by the
+agent. Put the same `session` on both and `mvmeter cost --by session` adds
+them up. A restore on another node under the same ID is joined by the ID
+itself in the fleet view, but the lost node's agent cannot close its
+snapshot interval: the snapshot is billed up to that agent's last flush.
 
 ## Pricing
 
-`snapshot_bytes` is priced per GB-month (1 GB = 10^9 bytes, a month = 30
-days) at the rate card's `snapshot_gb_month`, or `gb_month_stored` when it
-is not set, and reported as its own cost component, `snapshot`:
+Both parts are priced per GB-month (1 GB = 10^9 bytes, a month = 30 days)
+and reported together as one cost component, `snapshot`:
+
+| Interval field | Rate card field | Falls back to |
+| --- | --- | --- |
+| `snapshot_bytes` (on the node) | `snapshot_gb_month` | `gb_month_stored` |
+| `snapshot_object_bytes` (object storage) | `object_gb_month` | `snapshot_gb_month`, then `gb_month_stored` |
 
 ```json
 { "node_type": "m7i.2xlarge", "vcpu_second": 0.0000116, "gib_second": 0.0000013,
-  "gb_month_stored": 0.08, "gb_egress": 0.09, "snapshot_gb_month": 0.023 }
+  "gb_month_stored": 0.08, "gb_egress": 0.09, "object_gb_month": 0.023 }
 ```
 
 Exports carry it as `mvmeter_cost_total{component="snapshot"}` and the

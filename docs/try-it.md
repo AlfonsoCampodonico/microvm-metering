@@ -70,8 +70,9 @@ off) and takes one JSON object per line, answering `ok` or `error: ...`:
 
 `event` is `pause`, `resume`, `snapshot`, `restore` or `discard` (`start` and
 `stop` too, for runtimes the agent can't watch). Give a snapshot its location
-(`--snapshot-path /srv/snap/vm1`) so its storage is metered until it is
-deleted, even after the VMM exits; see [snapshots.md](snapshots.md). If you pause with the cgroup freezer
+(`--snapshot-path /srv/snap/vm1`, and `--object-bytes` once it is in S3) so
+its storage is metered until it is deleted, even after the VMM exits; see
+[snapshots.md](snapshots.md). If you pause with the cgroup freezer
 instead (`echo 1 > /sys/fs/cgroup/firecracker/vm1/cgroup.freeze`), the agent
 sees it on its own and nothing needs to be sent.
 
