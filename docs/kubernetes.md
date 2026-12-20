@@ -138,7 +138,7 @@ RuntimeClass (handler `runc`, with overhead) is metered by pod UID with its
 tenant annotation and an `overhead` cost while a plain pod is not, that a pause sent with
 `mvmeter-agent notify` over the host event socket splits the interval, and
 that the ledger survives a pod restart. It needs a cgroup v2 host; CI runs it
-in the `kubernetes` workflow.
+in the `kubernetes` workflow, which only runs when started from the Actions tab.
 
 ```bash
 deploy/e2e/kind-e2e.sh          # KEEP=1 leaves the cluster up

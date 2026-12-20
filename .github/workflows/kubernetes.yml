@@ -1,14 +1,10 @@
 name: kubernetes
+# Manual only: run it from the Actions tab.
 on:
-  push:
-    branches: [main]
-    paths: [deploy/**, crates/**, Cargo.toml, Cargo.lock, .dockerignore, .github/workflows/kubernetes.yml]
-  pull_request:
-    paths: [deploy/**, crates/**, Cargo.toml, Cargo.lock, .dockerignore, .github/workflows/kubernetes.yml]
   workflow_dispatch:
 concurrency:
   group: kubernetes-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   chart:
     runs-on: ubuntu-24.04
