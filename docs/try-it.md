@@ -7,6 +7,7 @@ cargo build
 ./target/debug/mvmeter --ledger examples/intervals.jsonl intervals
 ./target/debug/mvmeter --ledger examples/intervals.jsonl cost --by tenant
 ./target/debug/mvmeter --ledger examples/intervals.jsonl --rates examples/rates.json idle --by session
+./target/debug/mvmeter --ledger examples/intervals.jsonl --rates examples/rates.json idle --by session --what-if pause=30s
 ```
 
 ## 2. Real cgroup v2, no KVM (Linux, root)

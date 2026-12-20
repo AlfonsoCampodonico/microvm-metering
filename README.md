@@ -78,6 +78,7 @@ sudo ./target/release/mvmeter-agent \
 
 mvmeter cost --by session --since 24h
 mvmeter idle --by tenant
+mvmeter idle --by session --since 24h --what-if pause=30s   # see docs/what-if.md
 ```
 
 Identity comes from a sidecar file the orchestrator writes before boot,
