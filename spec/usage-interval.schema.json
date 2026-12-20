@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AlfonsoCampodonico/microvm-metering/spec/usage-interval/v0",
+  "title": "Usage interval (v0, draft)",
+  "description": "One sandbox, in one lifecycle state, between two lifecycle events. Raw, append-only measurement; cost is derived from it later. Any runtime can emit this format without running mvmeter-agent.",
+  "type": "object",
+  "required": ["interval_id", "sandbox_id", "node", "runtime", "state", "start_ms", "end_ms", "identity", "resources"],
+  "properties": {
+    "interval_id": { "type": "string", "description": "Unique per interval." },
+    "sandbox_id": { "type": "string", "description": "Runtime's ID for the VM (e.g. the jailer ID). Not a billing key." },
+    "node": { "type": "string", "description": "Host the sandbox ran on." },
+    "runtime": { "type": "string", "examples": ["firecracker", "cloud-hypervisor", "kata"] },
+    "state": { "enum": ["running", "paused", "snapshotted"] },
+    "start_ms": { "type": "integer", "minimum": 0, "description": "Unix epoch milliseconds of the opening lifecycle event." },
+    "end_ms": { "type": "integer", "minimum": 0, "description": "Unix epoch milliseconds of the closing lifecycle event. end_ms >= start_ms." },
+    "identity": {
+      "type": "object",
+      "description": "Who the usage belongs to. One session may span many sandboxes.",
+      "properties": {
+        "tenant": { "type": ["string", "null"] },
+        "session": { "type": ["string", "null"] },
+        "task": { "type": ["string", "null"] },
+        "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["vcpu_alloc", "cpu_usage_usec", "mem_alloc_bytes"],
+      "properties": {
+        "vcpu_alloc": { "type": "integer", "minimum": 0, "description": "vCPUs allocated to the guest. 0 means unknown." },
+        "cpu_usage_usec": { "type": "integer", "minimum": 0, "description": "Host CPU time consumed during the interval (cgroup v2 cpu.stat usage_usec delta)." },
+        "mem_alloc_bytes": { "type": "integer", "minimum": 0, "description": "Guest memory allocated. 0 means unknown." },
+        "mem_peak_bytes": { "type": "integer", "minimum": 0, "description": "cgroup memory.peak at interval close." },
+        "disk_bytes": { "type": "integer", "minimum": 0 },
+        "net_tx_bytes": { "type": "integer", "minimum": 0, "description": "Bytes the guest sent." },
+        "net_rx_bytes": { "type": "integer", "minimum": 0, "description": "Bytes the guest received." }
+      }
+    },
+    "flags": {
+      "type": "array",
+      "description": "Data-quality markers.",
+      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown"] }
+    }
+  }
+}

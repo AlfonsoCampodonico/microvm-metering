@@ -1,0 +1,7 @@
+{
+  "node_type": "example-x86-8vcpu-32gib",
+  "vcpu_second": 0.0000116,
+  "gib_second": 0.0000013,
+  "gb_month_stored": 0.08,
+  "gb_egress": 0.09
+}

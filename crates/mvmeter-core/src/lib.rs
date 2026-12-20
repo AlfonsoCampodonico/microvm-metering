@@ -1,0 +1,15 @@
+//! Core data model for microvm-metering.
+//!
+//! The unit of measurement is a [`UsageInterval`]: one sandbox, in one
+//! lifecycle state, between two lifecycle events. Intervals are raw,
+//! append-only measurements. Cost is always *derived* from them through a
+//! [`RateCard`] and an [`AllocationPolicy`], so history can be re-priced when
+//! rates or policies change.
+
+pub mod cost;
+pub mod interval;
+pub mod rate_card;
+
+pub use cost::{AllocationPolicy, CostRecord, Rollup};
+pub use interval::{Identity, Resources, SandboxState, UsageInterval};
+pub use rate_card::RateCard;

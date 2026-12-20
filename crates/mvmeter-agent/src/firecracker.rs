@@ -1,0 +1,227 @@
+//! Firecracker adapter: watches the jailer's cgroup v2 tree with inotify.
+//!
+//! With `--cgroup-version 2` the jailer creates one cgroup per microVM at
+//! `/sys/fs/cgroup/<parent-cgroup>/<id>` (the parent defaults to the
+//! executable name, `firecracker`). The kernel flips `populated` in that
+//! cgroup's `cgroup.events` when the first process enters and when the last
+//! one leaves, and raises an inotify modify event each time. That gives exact
+//! start and stop times without polling, and the cgroup directory is still
+//! there at stop time, so the final `cpu.stat` read is complete.
+//!
+//! Pause and resume happen over the Firecracker API socket and are invisible
+//! to cgroups; they arrive with the API-socket adapter in a later milestone.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
+
+use crate::{
+    adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter},
+    cgroup, now_ms,
+};
+
+pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup/firecracker";
+
+struct Watched {
+    id: String,
+    path: PathBuf,
+    running: bool,
+    /// cgroup CPU time already accounted for by a closed interval.
+    metered_usec: u64,
+}
+
+pub struct CgroupWatcher {
+    root: PathBuf,
+    inotify: Inotify,
+    root_wd: WatchDescriptor,
+    sandboxes: HashMap<WatchDescriptor, Watched>,
+    by_id: HashMap<String, WatchDescriptor>,
+    pending: VecDeque<LifecycleEvent>,
+    buf: Vec<u8>,
+}
+
+impl CgroupWatcher {
+    /// Start watching `root`. Sandboxes already running are reported as
+    /// `Start` events with `partial_start` set.
+    pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        let inotify = Inotify::init()?;
+        let root_wd = inotify.watches().add(
+            &root,
+            WatchMask::CREATE | WatchMask::DELETE | WatchMask::ONLYDIR,
+        )?;
+        let mut w = Self {
+            root,
+            inotify,
+            root_wd,
+            sandboxes: HashMap::new(),
+            by_id: HashMap::new(),
+            pending: VecDeque::new(),
+            buf: vec![0; 64 * 1024],
+        };
+        let mut existing: Vec<String> = fs::read_dir(&w.root)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .collect();
+        existing.sort();
+        for id in existing {
+            w.track(&id, true)?;
+        }
+        Ok(w)
+    }
+
+    /// Watch a sandbox cgroup and emit `Start` if it is already populated.
+    fn track(&mut self, id: &str, partial: bool) -> io::Result<()> {
+        if self.by_id.contains_key(id) {
+            return Ok(());
+        }
+        let path = self.root.join(id);
+        // Watching the directory (not the file) also covers runtimes, and
+        // tests, where cgroup.events appears a moment after the directory.
+        let wd = match self.inotify.watches().add(
+            &path,
+            WatchMask::MODIFY | WatchMask::CREATE | WatchMask::ONLYDIR,
+        ) {
+            Ok(wd) => wd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        self.by_id.insert(id.to_string(), wd.clone());
+        self.sandboxes.insert(
+            wd.clone(),
+            Watched {
+                id: id.to_string(),
+                path,
+                running: false,
+                metered_usec: 0,
+            },
+        );
+        self.refresh(&wd, partial);
+        Ok(())
+    }
+
+    /// Re-read `populated` and queue a start or stop on change.
+    ///
+    /// `initial_scan` is true for cgroups that existed before the agent
+    /// started: a running one becomes a partial start, and an empty one is
+    /// treated as already metered so restarts never double count.
+    fn refresh(&mut self, wd: &WatchDescriptor, initial_scan: bool) {
+        let Some(w) = self.sandboxes.get_mut(wd) else {
+            return;
+        };
+        let Ok(populated) = cgroup::populated(&w.path) else {
+            return;
+        };
+        let event = |kind, partial_start, missed_start| LifecycleEvent {
+            sandbox_id: w.id.clone(),
+            kind,
+            at_ms: now_ms(),
+            cgroup_path: w.path.clone(),
+            partial_start,
+            missed_start,
+        };
+        match (w.running, populated) {
+            (false, true) => {
+                self.pending
+                    .push_back(event(LifecycleKind::Start, initial_scan, false));
+                w.running = true;
+            }
+            (true, false) => {
+                self.pending
+                    .push_back(event(LifecycleKind::Stop, false, false));
+                w.running = false;
+                w.metered_usec = cgroup::cpu_usage_usec(&w.path).unwrap_or(w.metered_usec);
+            }
+            (false, false) => {
+                // A run that started and ended between two looks (or before
+                // the watch existed). Meter it rather than drop it.
+                let usage = cgroup::cpu_usage_usec(&w.path).unwrap_or(0);
+                if usage > w.metered_usec {
+                    if !initial_scan {
+                        self.pending
+                            .push_back(event(LifecycleKind::Start, false, true));
+                        self.pending
+                            .push_back(event(LifecycleKind::Stop, false, false));
+                    }
+                    w.metered_usec = usage;
+                }
+            }
+            (true, true) => {}
+        }
+    }
+
+    fn untrack(&mut self, id: &str) {
+        let Some(wd) = self.by_id.remove(id) else {
+            return;
+        };
+        // The kernel drops the watch itself when the directory goes away.
+        let _ = self.inotify.watches().remove(wd.clone());
+        if let Some(w) = self.sandboxes.remove(&wd) {
+            if w.running {
+                self.pending.push_back(LifecycleEvent {
+                    sandbox_id: w.id,
+                    kind: LifecycleKind::Stop,
+                    at_ms: now_ms(),
+                    cgroup_path: w.path,
+                    partial_start: false,
+                    missed_start: false,
+                });
+            }
+        }
+    }
+
+    fn pump(&mut self) -> io::Result<()> {
+        let mut buf = std::mem::take(&mut self.buf);
+        let events: Vec<(WatchDescriptor, EventMask, Option<String>)> = self
+            .inotify
+            .read_events_blocking(&mut buf)?
+            .map(|e| {
+                (
+                    e.wd,
+                    e.mask,
+                    e.name.and_then(OsStr::to_str).map(String::from),
+                )
+            })
+            .collect();
+        self.buf = buf;
+        for (wd, mask, name) in events {
+            if wd == self.root_wd {
+                let Some(name) = name else { continue };
+                if !mask.contains(EventMask::ISDIR) {
+                    continue;
+                }
+                if mask.contains(EventMask::CREATE) {
+                    self.track(&name, false)?;
+                } else if mask.contains(EventMask::DELETE) {
+                    self.untrack(&name);
+                }
+            } else if name.as_deref() == Some("cgroup.events") {
+                self.refresh(&wd, false);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl RuntimeAdapter for CgroupWatcher {
+    fn name(&self) -> &'static str {
+        "firecracker"
+    }
+
+    fn next_event(&mut self) -> io::Result<Option<LifecycleEvent>> {
+        while self.pending.is_empty() {
+            self.pump()?;
+        }
+        Ok(self.pending.pop_front())
+    }
+}

@@ -1,0 +1,45 @@
+# Roadmap
+
+Each milestone ends with something you can demo.
+
+1. **M0: Spike** *(in progress)*. A Rust agent on one host that watches
+   Firecracker start and stop events and reads cgroup v2 stats.
+   - Done: inotify cgroup watcher, collector, JSONL ledger, identity sidecars,
+     `mvmeter cost | idle | intervals`, tests on fake and real cgroup v2.
+   - Exit: correct intervals for 1,000 sandboxes of 5 to 60 seconds on a real
+     Firecracker host, checked against VMM logs.
+2. **M1: MVP ledger.** SQLite store, static rate card file, graceful shutdown
+   (flush open intervals on SIGTERM), and the pause simulator.
+   - Exit: `mvmeter cost --by session --since 24h` and
+     `mvmeter idle --what-if pause=30s` work on one node.
+3. **M2: Fleet.** Central aggregator, OTel metrics and CloudEvents export,
+   allocation policies for VMM overhead and warm pools.
+   - Exit: the cluster total matches the cloud bill within 5%.
+4. **M3: Kubernetes and Kata.** RuntimeClass-aware adapter, pod-overhead
+   accounting, identity from pod labels and annotations.
+   - Exit: runs as a DaemonSet with a Helm chart.
+5. **M4: Token join and v0.1.** Join OTel GenAI spans by session, a Grafana
+   board, docs.
+   - Exit: one end-to-end example (agent session → compute + tokens → total).
+6. **M5: Snapshots.** Firecracker API-socket adapter for pause, snapshot and
+   restore; storage cost for snapshotted state; a second runtime adapter.
+   - Exit: one session spanning pause, snapshot and restore shows as one
+     continuous cost line.
+
+## Open questions
+
+- [ ] Identity on raw Firecracker: sidecar file (today), MMDS, or an
+      orchestrator API?
+- [ ] Guest-side vs host cgroup idle. Balloon devices and steal time may skew
+      `active_ratio`.
+- [ ] `memory.peak` is a lifetime high-water mark; per-interval peaks need a
+      reset (writable `memory.peak` on Linux 6.12+) at each boundary.
+- [ ] Disk usage: rootfs and overlay growth per sandbox.
+
+## Risks
+
+- **Accuracy is the whole product.** If totals don't match the cloud bill,
+  nobody trusts it. M2's 5% reconciliation gate exists for this reason.
+- **Runtime churn.** Runtimes expose different metrics. Keep adapters thin and
+  the core runtime-agnostic.
+- **Scope creep toward billing.** Stop at usage records.

@@ -1,0 +1,23 @@
+[package]
+name = "mvmeter-agent"
+description = "Per-host collector that turns microVM lifecycle events into exact usage intervals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mvmeter-agent"
+path = "src/main.rs"
+
+[dependencies]
+mvmeter-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+inotify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

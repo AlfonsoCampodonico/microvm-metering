@@ -1,0 +1,14 @@
+[package]
+name = "mvmeter"
+description = "Command-line interface for microVM sandbox cost and idle time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mvmeter-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

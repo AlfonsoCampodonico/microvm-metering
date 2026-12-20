@@ -1,0 +1,111 @@
+# microvm-metering
+
+Exact usage and cost metering for microVM sandboxes.
+
+`microvm-metering` measures what each sandbox actually used, from lifecycle
+events and host counters, and attributes that cost to the **tenant, session and
+task** that caused it. Think of it as OpenCost for short-lived, idle-heavy,
+VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
+
+> **Status: M0 spike.** The host agent meters Firecracker microVMs from the
+> jailer's cgroup v2 tree and writes a local ledger; the CLI prices it. No
+> fleet aggregation, pause/snapshot tracking or exporters yet. See the
+> [roadmap](docs/roadmap.md).
+
+## Why
+
+Kubecost and OpenCost split shared node cost across long-lived pods. Sandbox
+fleets break the assumptions behind that model:
+
+- **Lifetimes are shorter than the scrape interval.** A 20-second sandbox can
+  start and stop between two Prometheus scrapes and never show up.
+- **The VM ID is the wrong key.** One agent session can span several microVMs
+  through pause, snapshot and restore. You bill per tenant, session or task.
+- **Idle time drives cost.** Agents mostly wait on model calls while the VM
+  bills the whole time. Nobody reports how much of that was idle.
+- **Overhead has no owner.** VMM memory, warm pools, snapshot storage and
+  unused node capacity get paid for but never allocated.
+- **Compute is only half the bill.** Token spend lives with the model provider.
+
+Hosted sandbox platforms meter per sandbox for their own billing. Teams running
+their own fleets have no open-source equivalent. More in
+[docs/problem.md](docs/problem.md).
+
+## How it works
+
+```
+ Firecracker / jailer          mvmeter-agent (per host)                 mvmeter CLI
+ ───────────────────          ────────────────────────                 ───────────
+ mkdir cgroup  ───inotify──▶  track sandbox
+ process enters ──populated=1─▶ open interval, read cpu.stat baseline
+ process exits ──populated=0──▶ close interval: cpu.stat, memory.peak,  ──▶ cost / idle
+                               tap bytes, identity sidecar ──▶ ledger      by session…
+```
+
+No polling: the kernel raises an inotify event when a cgroup's `populated`
+flag flips, so start and stop times are exact and the final counters are read
+while the cgroup still exists. Details in [docs/architecture.md](docs/architecture.md).
+
+The unit of measurement is a **usage interval**: one sandbox, in one state,
+between two lifecycle events. Cost is always derived from intervals, so
+history can be re-priced when rates or policies change. Schema:
+[spec/usage-interval.schema.json](spec/usage-interval.schema.json), model:
+[docs/data-model.md](docs/data-model.md).
+
+## Quick start
+
+```bash
+cargo build --release
+
+# Price the bundled example ledger
+./target/release/mvmeter --ledger examples/intervals.jsonl cost --by session
+./target/release/mvmeter --ledger examples/intervals.jsonl --rates examples/rates.json idle --by tenant
+
+# Try the agent on real cgroup v2, no KVM needed (root)
+sudo CGROUP_ROOT=/sys/fs/cgroup/mvmeter-demo ./scripts/demo-cgroup.sh
+```
+
+On a Firecracker host, run the jailer with `--cgroup-version 2` and at least
+one `--cgroup` limit (that is what makes it create a per-VM cgroup), and start
+the agent next to it:
+
+```bash
+sudo ./target/release/mvmeter-agent \
+  --cgroup-root /sys/fs/cgroup/firecracker \
+  --identity-dir /run/mvmeter/identity \
+  --ledger /var/lib/mvmeter/intervals.jsonl
+
+mvmeter cost --by session --since 24h
+mvmeter idle --by tenant
+```
+
+Identity comes from a sidecar file the orchestrator writes before boot,
+`<identity-dir>/<jailer-id>.json`:
+
+```json
+{"tenant": "acme", "session": "sess-9k2", "task": "build-4411",
+ "labels": {"kind": "build"}, "vcpus": 2, "mem_mib": 4096, "tap": "tap-7f3a"}
+```
+
+See [docs/try-it.md](docs/try-it.md) for the full walkthrough.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `crates/mvmeter-core` | Usage interval, rate card, cost records and rollups |
+| `crates/mvmeter-agent` | Host agent: runtime adapters, cgroup readers, collector, ledger |
+| `crates/mvmeter` | CLI: `cost`, `idle`, `intervals` |
+| `spec/` | Usage-interval JSON Schema, usable without the agent |
+| `docs/` | Problem, architecture, data model, roadmap |
+
+## Non-goals
+
+- Billing or invoicing. It produces usage records; a billing system consumes them.
+- Hosted-provider APIs in v1. Self-hosted fleets first.
+- Dashboards beyond a CLI and one Grafana board.
+- Enforcing budgets or killing sandboxes.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE).
