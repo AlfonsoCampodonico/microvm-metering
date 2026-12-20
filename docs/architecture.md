@@ -42,7 +42,8 @@ sandbox ID and its cgroup. Everything runtime-specific lives here.
 Each adapter runs on its own thread and feeds one channel; the agent keeps a
 collector per runtime so every interval records where it ran. If an adapter
 stops, the agent flushes open intervals and exits non-zero so its supervisor
-restarts it.
+restarts it. SIGTERM and SIGINT flush the same way and exit zero (see
+[Stop and restart](#stop-and-restart)).
 
 **Collector** (`mvmeter-agent::collector`). On every event it closes the
 sandbox's open interval with a fresh read of `cpu.stat` (`usage_usec`),
@@ -55,9 +56,41 @@ cases are kept, not dropped, and flagged:
 | `missed_start` | A whole run happened before the agent could see it; CPU is complete, wall time is not |
 | `stats_lost` | The cgroup vanished before the final read; last known counters are used |
 | `agent_shutdown` | Interval closed because the agent stopped |
+| `agent_restart` | The time the agent was down, metered from the checkpoint; memory peaks are not known for it |
+| `missed_stop` | With `agent_restart`: the sandbox stopped while the agent was down; CPU is complete, wall time is not |
 
-Restarting the agent never double counts: empty cgroups that exist at startup
-are treated as already metered.
+### Stop and restart
+
+On SIGTERM or SIGINT (or when an adapter stops) the agent closes every open
+interval at one instant, flagged `agent_shutdown`, and then writes a
+checkpoint, `<ledger>.open.json` by default (`--checkpoint` moves it,
+`--checkpoint none` turns it off). For each sandbox it holds the counters the
+interval closed at, the state, the cgroup and its inode, the identity and
+the adapter's metadata.
+
+The next run reads the checkpoint once and deletes it. Then:
+
+- A carried sandbox reported as already running (`partial_start`) in the
+  same cgroup gets one interval for the gap, from the stop to now, in the
+  state it was last seen in, flagged `agent_restart`. Its next interval
+  starts where the gap ends and is not flagged `partial_start`, because
+  nothing is missing.
+- A carried sandbox whose cgroup is still there but empty stopped while the
+  agent was down: a zero-length interval with its remaining CPU and IO,
+  flagged `agent_restart` and `missed_stop`.
+- A cgroup that was removed, or recreated (new inode, or counters lower than
+  carried), was a different run: the gap is not metered, and the new run is
+  `partial_start` as before.
+- A carried sandbox still running but not yet reported (an adapter waiting
+  on orchestrator metadata) waits for its partial start, and is carried
+  again if the agent stops first.
+
+Restarting the agent never double counts: each gap starts where the flushed
+interval ended, and empty cgroups that exist at startup are otherwise
+treated as already metered. Interval sequence numbers continue across
+restarts, so interval IDs stay unique. SIGKILL, a crash or a host reboot
+skip the flush: the open intervals since the last transition are lost, and
+the next run starts them as `partial_start`.
 
 **Identity.** The orchestrator stamps tenant, session and task. On raw
 Firecracker that is a sidecar JSON file per jailer ID, which also carries the

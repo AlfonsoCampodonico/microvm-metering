@@ -10,6 +10,7 @@ use mvmeter_core::{Identity, Resources, SandboxState, UsageInterval};
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind, SandboxMeta},
     cgroup::{self, CpuStat, IoStat, PeakReader},
+    checkpoint::{self, Carried, Counters},
     identity::Sidecar,
     net::{NetCounters, NetPaths, TapMeter},
 };
@@ -21,6 +22,51 @@ struct Sample {
     io: IoStat,
     oom_kills: u64,
     net: NetCounters,
+}
+
+impl Sample {
+    fn to_counters(self) -> Counters {
+        Counters {
+            cpu_usage_usec: self.cpu.usage_usec,
+            cpu_user_usec: self.cpu.user_usec,
+            cpu_system_usec: self.cpu.system_usec,
+            cpu_throttled_usec: self.cpu.throttled_usec,
+            io_read_bytes: self.io.rbytes,
+            io_write_bytes: self.io.wbytes,
+            io_read_ops: self.io.rios,
+            io_write_ops: self.io.wios,
+            oom_kills: self.oom_kills,
+            tap_rx_bytes: self.net.rx_bytes,
+            tap_rx_packets: self.net.rx_packets,
+            tap_tx_bytes: self.net.tx_bytes,
+            tap_tx_packets: self.net.tx_packets,
+        }
+    }
+
+    fn from_counters(c: &Counters) -> Self {
+        Sample {
+            cpu: CpuStat {
+                usage_usec: c.cpu_usage_usec,
+                user_usec: c.cpu_user_usec,
+                system_usec: c.cpu_system_usec,
+                throttled_usec: c.cpu_throttled_usec,
+                ..Default::default()
+            },
+            io: IoStat {
+                rbytes: c.io_read_bytes,
+                wbytes: c.io_write_bytes,
+                rios: c.io_read_ops,
+                wios: c.io_write_ops,
+            },
+            oom_kills: c.oom_kills,
+            net: NetCounters {
+                rx_bytes: c.tap_rx_bytes,
+                rx_packets: c.tap_rx_packets,
+                tx_bytes: c.tap_tx_bytes,
+                tx_packets: c.tap_tx_packets,
+            },
+        }
+    }
 }
 
 struct Open {
@@ -60,6 +106,9 @@ pub struct Collector {
     /// Adapter-supplied metadata per running sandbox, kept from `Start` so
     /// later transitions without it (freezer, event socket) keep identity.
     metas: HashMap<String, SandboxMeta>,
+    /// Sandboxes that were open when the previous agent run stopped (see
+    /// [`crate::checkpoint`]), waiting for their `partial_start`.
+    carried: HashMap<String, Carried>,
     seq: u64,
 }
 
@@ -77,8 +126,29 @@ impl Collector {
             nets: HashMap::new(),
             tap_search: HashMap::new(),
             metas: HashMap::new(),
+            carried: HashMap::new(),
             seq: 0,
         }
+    }
+
+    /// Pick up where a previous run stopped: `carried` are its open
+    /// sandboxes for this runtime, `seq` its last interval sequence number.
+    pub fn resume(mut self, carried: Vec<Carried>, seq: u64) -> Self {
+        self.seq = self.seq.max(seq);
+        for c in carried {
+            self.carried.insert(c.sandbox_id.clone(), c);
+        }
+        self
+    }
+
+    /// Last interval sequence number used, for the checkpoint.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Carried sandboxes not yet matched to a running sandbox.
+    pub fn carried_count(&self) -> usize {
+        self.carried.len()
     }
 
     pub fn with_identity_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -140,6 +210,24 @@ impl Collector {
 
     /// Apply one event. Returns the interval it closed, if any.
     pub fn handle(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
+        // A sandbox carried over a restart keeps the adapter metadata it had,
+        // unless the adapter sends fresh metadata with its partial start.
+        if ev.kind == LifecycleKind::Start && ev.partial_start && ev.meta.is_none() {
+            let kept = self
+                .carried
+                .get(&ev.sandbox_id)
+                .filter(|c| c.cgroup == ev.cgroup_path)
+                .and_then(|c| c.meta.clone());
+            if let Some(m) = kept {
+                let mut ev = ev.clone();
+                ev.meta = Some(Box::new(m));
+                return self.handle_event(&ev);
+            }
+        }
+        self.handle_event(ev)
+    }
+
+    fn handle_event(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
         use LifecycleKind::*;
         let closed = self.apply(ev);
         match (&ev.meta, ev.kind) {
@@ -169,7 +257,15 @@ impl Collector {
                     self.tap_search
                         .insert(ev.sandbox_id.clone(), ev.at_ms + TAP_SEARCH_MS);
                 }
-                closed
+                let gap = match ev.partial_start {
+                    true => self.bridge_gap(ev),
+                    false => {
+                        // A fresh start: whatever ran under this ID before is over.
+                        self.carried.remove(&ev.sandbox_id);
+                        None
+                    }
+                };
+                closed.or(gap)
             }
             Pause => self.transition(ev, SandboxState::Paused),
             Resume | Restore => self.transition(ev, SandboxState::Running),
@@ -185,26 +281,134 @@ impl Collector {
 
     /// Close every open interval, e.g. on agent shutdown.
     pub fn flush(&mut self, at_ms: u64) -> Vec<UsageInterval> {
-        let ids: Vec<String> = self.open.keys().cloned().collect();
-        ids.into_iter()
-            .filter_map(|id| {
-                let cgroup = self.open[&id].cgroup.clone();
-                let mut i = self.close(&LifecycleEvent {
-                    sandbox_id: id,
-                    kind: LifecycleKind::Stop,
-                    at_ms,
-                    cgroup_path: cgroup,
-                    partial_start: false,
-                    missed_start: false,
-                    meta: None,
-                })?;
-                self.nets.remove(&i.sandbox_id);
-                self.tap_search.remove(&i.sandbox_id);
-                self.metas.remove(&i.sandbox_id);
-                i.flags.push("agent_shutdown".into());
-                Some(i)
-            })
-            .collect()
+        self.shutdown(at_ms).0
+    }
+
+    /// Close every open interval at `at_ms` (flagged `agent_shutdown`) and
+    /// return, with them, what the next run needs to meter the gap: one
+    /// [`Carried`] per sandbox whose counters could still be read, plus any
+    /// carried sandboxes this run never matched.
+    pub fn shutdown(&mut self, at_ms: u64) -> (Vec<UsageInterval>, Vec<Carried>) {
+        let mut ids: Vec<String> = self.open.keys().cloned().collect();
+        ids.sort();
+        let mut closed = Vec::new();
+        let mut carry = Vec::new();
+        for id in ids {
+            let cgroup = self.open[&id].cgroup.clone();
+            let ev = LifecycleEvent {
+                sandbox_id: id.clone(),
+                kind: LifecycleKind::Stop,
+                at_ms,
+                cgroup_path: cgroup,
+                partial_start: false,
+                missed_start: false,
+                meta: None,
+            };
+            let Some((mut i, c)) = self.close_full(&ev) else {
+                continue;
+            };
+            self.nets.remove(&id);
+            self.tap_search.remove(&id);
+            self.metas.remove(&id);
+            i.flags.push("agent_shutdown".into());
+            closed.push(i);
+            carry.extend(c);
+        }
+        carry.extend(self.carried.drain().map(|(_, c)| c));
+        (closed, carry)
+    }
+
+    /// Emit the interval for the time the agent was down, if `ev` (a
+    /// `partial_start`, already opened) is a sandbox the previous run was
+    /// metering and its cgroup is the same one.
+    fn bridge_gap(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
+        let c = self.carried.remove(&ev.sandbox_id)?;
+        let open = self.open.get_mut(&ev.sandbox_id)?;
+        let same_cgroup = c.cgroup == open.cgroup
+            && (c.cgroup_ino.is_none() || c.cgroup_ino == checkpoint::inode(&open.cgroup));
+        let monotonic = open.base.cpu.usage_usec >= c.counters.cpu_usage_usec;
+        if !same_cgroup || !monotonic || ev.at_ms < c.at_ms {
+            eprintln!(
+                "mvmeter-agent: {}: not the sandbox metered before the restart; gap not metered",
+                ev.sandbox_id
+            );
+            return None;
+        }
+        // The gap is metered, so the new interval's start is continuous.
+        open.flags.retain(|f| f != "partial_start");
+        let end = open.base;
+        Some(self.gap_interval(c, end, ev.at_ms, "agent_restart"))
+    }
+
+    /// Settle carried sandboxes no adapter reported as running: call it
+    /// once the adapters' startup scans have been delivered. Ones still
+    /// running stay carried for a late `partial_start` (or the next
+    /// checkpoint). A sandbox whose cgroup is still there but empty stopped
+    /// while the agent was down: it
+    /// gets a zero-length interval (stop time unknown) with the CPU, IO and
+    /// network it used after the last run stopped, flagged `missed_stop`.
+    pub fn settle_carried(&mut self) -> Vec<UsageInterval> {
+        let mut out = Vec::new();
+        let mut ids: Vec<String> = self.carried.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let c = &self.carried[&id];
+            let same = c.cgroup_ino.is_none() || c.cgroup_ino == checkpoint::inode(&c.cgroup);
+            let populated = cgroup::populated(&c.cgroup).ok();
+            if same && populated == Some(true) {
+                // Still running: an adapter that reports late (e.g. one
+                // waiting on orchestrator metadata) will still match it.
+                continue;
+            }
+            let c = self.carried.remove(&id).expect("listed");
+            let stopped = populated == Some(false);
+            let end = match (same && stopped, cgroup::cpu_stat(&c.cgroup)) {
+                (true, Ok(cpu)) if cpu.usage_usec >= c.counters.cpu_usage_usec => {
+                    let mut end = Sample::from_counters(&c.counters);
+                    end.cpu = cpu;
+                    end.io = cgroup::io_stat(&c.cgroup);
+                    end.oom_kills = cgroup::oom_kills(&c.cgroup).unwrap_or(end.oom_kills);
+                    // The tap is gone with the VMM; its last counters are ours.
+                    end
+                }
+                _ => {
+                    eprintln!(
+                        "mvmeter-agent: {id}: carried from the last run but not found running or \
+                         stopped in the same cgroup; the time since the last run stopped is not metered"
+                    );
+                    continue;
+                }
+            };
+            let at = c.at_ms;
+            let mut i = self.gap_interval(c, end, at, "agent_restart");
+            i.flags.push("missed_stop".into());
+            out.push(i);
+        }
+        out
+    }
+
+    fn gap_interval(&mut self, c: Carried, end: Sample, end_ms: u64, flag: &str) -> UsageInterval {
+        let b = Sample::from_counters(&c.counters);
+        self.seq += 1;
+        UsageInterval {
+            interval_id: format!("{}-{}-{}", c.sandbox_id, c.at_ms, self.seq),
+            sandbox_id: c.sandbox_id,
+            node: self.node.clone(),
+            runtime: self.runtime.to_string(),
+            state: c.state,
+            start_ms: c.at_ms,
+            end_ms: end_ms.max(c.at_ms),
+            identity: c.identity,
+            // Peaks are not known for the gap and stay zero.
+            resources: Resources {
+                vcpu_alloc: c.vcpus,
+                mem_alloc_bytes: c.mem_bytes,
+                overhead_cpu_millis: c.overhead_cpu_millis,
+                overhead_mem_bytes: c.overhead_mem_bytes,
+                ..deltas(&b, &end)
+            },
+            flags: vec![flag.to_string()],
+        }
     }
 
     fn transition(&mut self, ev: &LifecycleEvent, next: SandboxState) -> Option<UsageInterval> {
@@ -307,7 +511,14 @@ impl Collector {
     }
 
     fn close(&mut self, ev: &LifecycleEvent) -> Option<UsageInterval> {
+        self.close_full(ev).map(|(i, _)| i)
+    }
+
+    /// Close the open interval; also returns what a restart needs to carry
+    /// on from its end counters, unless they could not be read.
+    fn close_full(&mut self, ev: &LifecycleEvent) -> Option<(UsageInterval, Option<Carried>)> {
         let mut open = self.open.remove(&ev.sandbox_id)?;
+        let mut fresh = true;
         let end = match self.sample(
             &ev.sandbox_id,
             &open.cgroup,
@@ -318,6 +529,7 @@ impl Collector {
             Some(s) => s,
             None => {
                 open.flags.push("stats_lost".into());
+                fresh = false;
                 open.last
             }
         };
@@ -334,9 +546,25 @@ impl Collector {
         if lifetime_peak && !open.fresh_cgroup {
             open.flags.push("mem_peak_lifetime".into());
         }
-        let (b, e) = (open.base, end);
+        let carry = fresh.then(|| Carried {
+            runtime: self.runtime.to_string(),
+            sandbox_id: ev.sandbox_id.clone(),
+            state: open.state,
+            at_ms: ev.at_ms.max(open.start_ms),
+            cgroup: open.cgroup.clone(),
+            cgroup_ino: checkpoint::inode(&open.cgroup),
+            counters: end.to_counters(),
+            identity: open.identity.clone(),
+            vcpus: open.vcpus,
+            mem_bytes: open.mem_bytes,
+            taps: open.taps.clone(),
+            netns: open.netns.clone(),
+            overhead_cpu_millis: open.overhead_cpu_millis,
+            overhead_mem_bytes: open.overhead_mem_bytes,
+            meta: self.metas.get(&ev.sandbox_id).cloned(),
+        });
         self.seq += 1;
-        Some(UsageInterval {
+        let interval = UsageInterval {
             interval_id: format!("{}-{}-{}", ev.sandbox_id, open.start_ms, self.seq),
             sandbox_id: ev.sandbox_id.clone(),
             node: self.node.clone(),
@@ -347,29 +575,16 @@ impl Collector {
             identity: open.identity,
             resources: Resources {
                 vcpu_alloc: open.vcpus,
-                cpu_usage_usec: e.cpu.usage_usec.saturating_sub(b.cpu.usage_usec),
                 mem_alloc_bytes: open.mem_bytes,
                 mem_peak_bytes: mem_peak,
-                disk_bytes: 0,
-                // From the host's side of the tap, rx is what the guest sent.
-                net_tx_bytes: e.net.rx_bytes.saturating_sub(b.net.rx_bytes),
-                net_rx_bytes: e.net.tx_bytes.saturating_sub(b.net.tx_bytes),
-                cpu_user_usec: e.cpu.user_usec.saturating_sub(b.cpu.user_usec),
-                cpu_system_usec: e.cpu.system_usec.saturating_sub(b.cpu.system_usec),
-                cpu_throttled_usec: e.cpu.throttled_usec.saturating_sub(b.cpu.throttled_usec),
                 mem_swap_peak_bytes: swap_peak,
-                oom_kills: e.oom_kills.saturating_sub(b.oom_kills),
-                io_read_bytes: e.io.rbytes.saturating_sub(b.io.rbytes),
-                io_write_bytes: e.io.wbytes.saturating_sub(b.io.wbytes),
-                io_read_ops: e.io.rios.saturating_sub(b.io.rios),
-                io_write_ops: e.io.wios.saturating_sub(b.io.wios),
-                net_tx_packets: e.net.rx_packets.saturating_sub(b.net.rx_packets),
-                net_rx_packets: e.net.tx_packets.saturating_sub(b.net.tx_packets),
                 overhead_cpu_millis: open.overhead_cpu_millis,
                 overhead_mem_bytes: open.overhead_mem_bytes,
+                ..deltas(&open.base, &end)
             },
             flags: open.flags,
-        })
+        };
+        Some((interval, carry))
     }
 
     /// Read counters. `None` if the cgroup is gone. `net_fallback` stands in
@@ -408,5 +623,26 @@ impl Collector {
             self.nets.insert(id.to_string(), meter);
         }
         self.nets.get_mut(id)?.read()
+    }
+}
+
+/// Counter deltas between two samples; allocation and peaks are left zero.
+fn deltas(b: &Sample, e: &Sample) -> Resources {
+    Resources {
+        cpu_usage_usec: e.cpu.usage_usec.saturating_sub(b.cpu.usage_usec),
+        // From the host's side of the tap, rx is what the guest sent.
+        net_tx_bytes: e.net.rx_bytes.saturating_sub(b.net.rx_bytes),
+        net_rx_bytes: e.net.tx_bytes.saturating_sub(b.net.tx_bytes),
+        cpu_user_usec: e.cpu.user_usec.saturating_sub(b.cpu.user_usec),
+        cpu_system_usec: e.cpu.system_usec.saturating_sub(b.cpu.system_usec),
+        cpu_throttled_usec: e.cpu.throttled_usec.saturating_sub(b.cpu.throttled_usec),
+        oom_kills: e.oom_kills.saturating_sub(b.oom_kills),
+        io_read_bytes: e.io.rbytes.saturating_sub(b.io.rbytes),
+        io_write_bytes: e.io.wbytes.saturating_sub(b.io.wbytes),
+        io_read_ops: e.io.rios.saturating_sub(b.io.rios),
+        io_write_ops: e.io.wios.saturating_sub(b.io.wios),
+        net_tx_packets: e.net.rx_packets.saturating_sub(b.net.rx_packets),
+        net_rx_packets: e.net.tx_packets.saturating_sub(b.net.tx_packets),
+        ..Default::default()
     }
 }

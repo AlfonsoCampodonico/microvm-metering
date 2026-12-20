@@ -6,15 +6,19 @@ use std::{
 };
 
 const TAP_SEARCH_EVERY: Duration = Duration::from_secs(1);
+/// How long after start to wait for the adapters' startup scans before
+/// settling sandboxes carried from the last run that none of them reported.
+const SETTLE_AFTER: Duration = Duration::from_secs(2);
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
 use mvmeter_agent::{
     adapter::{self, Feed},
+    checkpoint::{self, Checkpoint},
     cloud_hypervisor, firecracker,
     ledger::Ledger,
     notify::{self, Notification},
-    Collector,
+    shutdown, Collector,
 };
 
 /// Meter microVMs on this host and append usage intervals to a ledger.
@@ -69,6 +73,12 @@ struct RunArgs {
     /// JSON lines otherwise. `-` writes JSON lines to stdout.
     #[arg(long, default_value = "/var/lib/mvmeter/intervals.db")]
     ledger: PathBuf,
+
+    /// Where to keep the sandboxes still open at shutdown, so the next run
+    /// meters the time the agent was down. Defaults to
+    /// `<ledger>.open.json`; `none` turns it off.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
 
     /// Directory of `<sandbox_id>.json` identity sidecars.
     #[arg(long)]
@@ -128,7 +138,26 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     if args.runtimes.is_empty() {
         bail!("--runtimes needs at least one runtime");
     }
+    // Before any thread exists, so every thread inherits the mask and only
+    // the waiter sees SIGTERM and SIGINT.
+    let signals = shutdown::block().context("blocking SIGTERM and SIGINT")?;
     let node = args.node.unwrap_or_else(hostname);
+    let checkpoint_path = match &args.checkpoint {
+        Some(p) if p.as_os_str() == "none" => None,
+        Some(p) => Some(p.clone()),
+        None if args.ledger.as_os_str() == "-" => None,
+        None => Some(checkpoint::default_path(&args.ledger)),
+    };
+    let mut resumed = checkpoint_path
+        .as_deref()
+        .map(checkpoint::take)
+        .unwrap_or_default();
+    if !resumed.open.is_empty() {
+        eprintln!(
+            "mvmeter-agent: carrying {} open sandboxes over from the last run",
+            resumed.open.len()
+        );
+    }
     let mut ledger = if args.ledger.as_os_str() == "-" {
         Ledger::stdout()
     } else {
@@ -181,6 +210,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             args.event_socket.display()
         );
     }
+    shutdown::spawn_waiter(signals, tx.clone());
     drop(tx);
 
     let mut collectors: HashMap<&'static str, Collector> = runtimes
@@ -190,20 +220,35 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             if let Some(dir) = &args.identity_dir {
                 c = c.with_identity_dir(dir);
             }
-            (*rt, c)
+            let (mine, rest) = std::mem::take(&mut resumed.open)
+                .into_iter()
+                .partition(|o| o.runtime == *rt);
+            resumed.open = rest;
+            let seq = resumed.seq.get(*rt).copied().unwrap_or(0);
+            (*rt, c.resume(mine, seq))
         })
         .collect();
 
     // Runs until an adapter stops: without it, intervals would go missing,
     // so exit and let the supervisor restart the agent.
     let mut stopped = None;
+    let started = Instant::now();
+    let mut settled = collectors.values().all(|c| c.carried_count() == 0);
     let mut last_search = Instant::now();
     loop {
         // While some sandbox's taps are still unknown, wake at least once a
-        // second to look for them; otherwise just wait for the next event.
+        // second to look for them; while carried sandboxes are unsettled,
+        // wake when they are due; otherwise just wait for the next event.
         let searching = collectors.values().any(|c| c.searching_taps() > 0);
-        let feed = if searching {
-            let wait = TAP_SEARCH_EVERY.saturating_sub(last_search.elapsed());
+        let mut wait = None;
+        if searching {
+            wait = Some(TAP_SEARCH_EVERY.saturating_sub(last_search.elapsed()));
+        }
+        if !settled {
+            let due = SETTLE_AFTER.saturating_sub(started.elapsed());
+            wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
+        }
+        let feed = if let Some(wait) = wait {
             match rx.recv_timeout(wait) {
                 Ok(feed) => Some(feed),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -227,7 +272,22 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                 stopped = Some(rt);
                 break;
             }
+            Some(Feed::Shutdown(sig)) => {
+                eprintln!(
+                    "mvmeter-agent: {}: flushing and stopping",
+                    shutdown::name(sig)
+                );
+                break;
+            }
             None => {}
+        }
+        if !settled && started.elapsed() >= SETTLE_AFTER {
+            for c in collectors.values_mut() {
+                for interval in c.settle_carried() {
+                    ledger.append(&interval)?;
+                }
+            }
+            settled = true;
         }
         if last_search.elapsed() >= TAP_SEARCH_EVERY {
             let now = mvmeter_agent::now_ms();
@@ -237,10 +297,39 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             last_search = Instant::now();
         }
     }
+    // Close what is open at one instant and leave the next run what it
+    // needs to meter the time until it starts (see `checkpoint`). The
+    // checkpoint is written only after every interval is in the ledger.
     let now = mvmeter_agent::now_ms();
-    for collector in collectors.values_mut() {
-        for interval in collector.flush(now) {
-            ledger.append(&interval)?;
+    let mut cp = Checkpoint {
+        written_ms: now,
+        ..Default::default()
+    };
+    // Carried sandboxes of runtimes not enabled this run stay carried.
+    cp.open.append(&mut resumed.open);
+    for (rt, collector) in collectors.iter_mut() {
+        let (closed, carry) = collector.shutdown(now);
+        for interval in &closed {
+            ledger.append(interval)?;
+        }
+        cp.open.extend(carry);
+        cp.seq.insert(rt.to_string(), collector.seq());
+    }
+    for (rt, seq) in resumed.seq {
+        cp.seq.entry(rt).or_insert(seq);
+    }
+    if let Some(path) = &checkpoint_path {
+        match checkpoint::write(path, &cp) {
+            Ok(()) if !cp.open.is_empty() => eprintln!(
+                "mvmeter-agent: {} open sandboxes saved to {}",
+                cp.open.len(),
+                path.display()
+            ),
+            Ok(()) => {}
+            Err(e) => eprintln!(
+                "mvmeter-agent: cannot write checkpoint {}: {e}; the next run will start them as partial",
+                path.display()
+            ),
         }
     }
     match stopped {

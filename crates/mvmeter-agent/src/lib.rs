@@ -9,6 +9,7 @@
 
 pub mod adapter;
 pub mod cgroup;
+pub mod checkpoint;
 pub mod cloud_hypervisor;
 pub mod collector;
 pub mod firecracker;
@@ -16,6 +17,7 @@ pub mod identity;
 pub mod ledger;
 pub mod net;
 pub mod notify;
+pub mod shutdown;
 
 pub use adapter::{Feed, LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta};
 pub use collector::Collector;

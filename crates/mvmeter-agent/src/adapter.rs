@@ -37,7 +37,8 @@ pub struct LifecycleEvent {
 }
 
 /// Identity and allocation an adapter got from its orchestrator.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SandboxMeta {
     pub identity: Identity,
     /// Workload vCPUs (not counting overhead).
@@ -75,6 +76,8 @@ pub enum Feed {
     Event(&'static str, LifecycleEvent),
     /// The named adapter stopped (its source ended or failed).
     Ended(&'static str),
+    /// The agent was asked to stop (signal number); see [`crate::shutdown`].
+    Shutdown(i32),
 }
 
 /// Run `adapter` on its own thread, forwarding each event tagged with the
