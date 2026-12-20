@@ -501,7 +501,7 @@ fn main() -> anyhow::Result<()> {
                 bail!("--idle-below is a percentage, 0 to 100");
             }
             policy.idle_below = idle_below / 100.0;
-            print_what_if(by, &intervals, &costs, &policy);
+            print_what_if(by, &intervals, &costs, &policy, &model);
         }
         &Cmd::Cost { by } | &Cmd::Idle { by, .. } => {
             let idle = matches!(cli.cmd, Cmd::Idle { .. });
@@ -577,7 +577,13 @@ fn main() -> anyhow::Result<()> {
 
 /// `idle --what-if`: today's idle cost next to what the policy would have
 /// saved, low and high (see `mvmeter_core::whatif`).
-fn print_what_if(by: By, intervals: &[UsageInterval], costs: &[CostRecord], policy: &Policy) {
+fn print_what_if(
+    by: By,
+    intervals: &[UsageInterval],
+    costs: &[CostRecord],
+    policy: &Policy,
+    model: &PriceModel,
+) {
     #[derive(Default)]
     struct Row {
         rollup: Rollup,
@@ -592,7 +598,7 @@ fn print_what_if(by: By, intervals: &[UsageInterval], costs: &[CostRecord], poli
         g.sandboxes.insert(i.sandbox_id.clone());
     }
     let (mut runs, mut measured) = (0usize, 0usize);
-    for e in whatif::estimate(intervals, costs, policy) {
+    for e in whatif::estimate_priced(intervals, costs, policy, model) {
         runs += 1;
         measured += e.exact as usize;
         let g = groups.entry(by.key(&intervals[e.first])).or_default();

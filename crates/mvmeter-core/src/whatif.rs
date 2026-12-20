@@ -20,14 +20,16 @@
 //! counted again.
 //!
 //! Pausing saves the run's compute cost; a snapshot also saves its memory
-//! cost (storage for the snapshot is not priced here). Savings are the
+//! cost but pays for storing the snapshot while it is held (see
+//! [`estimate_priced`]; sized at the run's memory peak, or its allocation
+//! when the peak is unknown). Savings are the
 //! interval's priced cost scaled by the saved share of its wall time, so
 //! discounts and billing rules carry over. Resume latency, warm-up after
 //! resume and pod overhead are not modelled.
 
 use std::str::FromStr;
 
-use crate::{idle, CostRecord, SandboxState, UsageInterval};
+use crate::{idle, CostRecord, PriceModel, SandboxState, UsageInterval};
 
 /// What the timeout does to an idle sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,10 +109,50 @@ pub struct RunEstimate {
 
 /// Estimate `policy` over `intervals` priced as `costs` (same order).
 /// Returns one estimate per run of running intervals with known vCPUs.
+/// Snapshot storage is left unpriced; see [`estimate_priced`].
 pub fn estimate(
     intervals: &[UsageInterval],
     costs: &[CostRecord],
     policy: &Policy,
+) -> Vec<RunEstimate> {
+    estimate_with(intervals, costs, policy, &|_| 0.0)
+}
+
+/// [`estimate`], with a `snapshot` policy paying for the snapshots it would
+/// have taken at `model`'s snapshot storage rate (rate card and
+/// adjustments of each interval).
+pub fn estimate_priced(
+    intervals: &[UsageInterval],
+    costs: &[CostRecord],
+    policy: &Policy,
+    model: &PriceModel,
+) -> Vec<RunEstimate> {
+    let rate = |i: &UsageInterval| {
+        let bytes = snapshot_size(i);
+        model.card_for(&i.node).snapshot_cost(bytes, 1.0) * model.multiplier(i)
+    };
+    estimate_with(intervals, costs, policy, &rate)
+}
+
+/// What a snapshot of the running sandbox would hold on disk: the memory it
+/// touched (its peak) when known, else all of its memory. Device state is
+/// small next to it; disk diffs are not counted.
+pub fn snapshot_size(i: &UsageInterval) -> u64 {
+    let r = &i.resources;
+    match r.mem_peak_bytes {
+        0 => r.mem_alloc_bytes,
+        p if r.mem_alloc_bytes > 0 => p.min(r.mem_alloc_bytes),
+        p => p,
+    }
+}
+
+/// `storage_per_sec(i)`: what holding a snapshot of interval `i`'s sandbox
+/// costs per second.
+fn estimate_with(
+    intervals: &[UsageInterval],
+    costs: &[CostRecord],
+    policy: &Policy,
+    storage_per_sec: &dyn Fn(&UsageInterval) -> f64,
 ) -> Vec<RunEstimate> {
     // Runs: per sandbox, in time order, adjacent running intervals.
     let mut order: Vec<usize> = (0..intervals.len()).collect();
@@ -121,7 +163,7 @@ pub fn estimate(
     let mut out = Vec::new();
     let mut run: Vec<usize> = Vec::new();
     let flush = |run: &mut Vec<usize>, out: &mut Vec<RunEstimate>| {
-        if let Some(e) = estimate_run(intervals, costs, run, policy) {
+        if let Some(e) = estimate_run(intervals, costs, run, policy, storage_per_sec) {
             out.push(e);
         }
         run.clear();
@@ -151,6 +193,7 @@ fn estimate_run(
     costs: &[CostRecord],
     run: &[usize],
     p: &Policy,
+    storage_per_sec: &dyn Fn(&UsageInterval) -> f64,
 ) -> Option<RunEstimate> {
     let &first = run.first()?;
     let (mut wall, mut alloc_usec, mut used_usec, mut saveable) = (0.0, 0.0, 0.0, 0.0);
@@ -163,7 +206,9 @@ fn estimate_run(
         let c = &costs[i];
         saveable += match p.action {
             Action::Pause => c.compute,
-            Action::Snapshot => c.compute + c.memory,
+            // Storage is paid only while snapshotted, i.e. for the saved
+            // seconds, so it comes off the per-second saving.
+            Action::Snapshot => c.compute + c.memory - storage_per_sec(iv) * d,
         };
     }
     if wall <= 0.0 {
@@ -192,7 +237,7 @@ fn estimate_run(
             (low, high)
         }
     };
-    let per_sec = saveable / wall;
+    let per_sec = (saveable / wall).max(0.0);
     Some(RunEstimate {
         first,
         sandbox_id: intervals[first].sandbox_id.clone(),
@@ -271,6 +316,38 @@ mod tests {
         let ivs = vec![iv("a", SandboxState::Running, 0, 100, 50.0)];
         let e = &estimate(&ivs, &price(&ivs), &pause30())[0];
         assert_eq!(e.saved_secs, (0.0, 20.0));
+    }
+
+    #[test]
+    fn snapshot_pays_for_storage_while_held() {
+        let mut ivs = vec![iv("a", SandboxState::Running, 0, 100, 1.0)];
+        ivs[0].resources.mem_peak_bytes = 500_000_000;
+        let costs = price(&ivs);
+        let snap: Policy = "snapshot=30s".parse().unwrap();
+        let free = &estimate(&ivs, &costs, &snap)[0];
+        // $1 vCPU-s + $0.5 GiB-s, 69 s saved.
+        assert!((free.saved.1 - 69.0 * 1.5).abs() < 1e-9);
+
+        // $0.1 per GB-second of snapshot: 0.5 GB costs $0.05 a second.
+        let mut m = PriceModel::from(RateCard {
+            node_type: "t".into(),
+            vcpu_second: 1.0,
+            gib_second: 0.5,
+            gb_month_stored: 0.0,
+            gb_egress: 0.0,
+            snapshot_gb_month: Some(0.1 * 30.0 * 86_400.0),
+        });
+        let e = &estimate_priced(&ivs, &costs, &snap, &m)[0];
+        assert!((e.saved.1 - 69.0 * 1.45).abs() < 1e-9, "{e:?}");
+        // Pausing stores nothing.
+        let p = &estimate_priced(&ivs, &costs, &pause30(), &m)[0];
+        assert!((p.saved.1 - 69.0).abs() < 1e-9);
+        // Storage dearer than the memory it frees: no saving, never a loss.
+        m.default.snapshot_gb_month = Some(1e9);
+        assert_eq!(
+            estimate_priced(&ivs, &costs, &snap, &m)[0].saved,
+            (0.0, 0.0)
+        );
     }
 
     #[test]
