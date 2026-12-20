@@ -56,8 +56,11 @@ still open.
 5. **M4: Token join and v0.1** *(in progress)*. Join OTel GenAI spans by
    session, a Grafana board, docs.
    - Done: Grafana board (`dashboards/mvmeter-cost.json`).
-   - In progress: GenAI span reader and per-model token pricing in the price
-     model. Still to do: wire tokens into `cost` and the exports, and docs.
+   - Done: `--spans` reads OTLP/JSON GenAI spans, `tokens` prices in the
+     price model, `cost --by session` shows sandbox and token cost side by
+     side, `mvmeter tokens` by model ([tokens.md](tokens.md)). Worked
+     example: [examples/agent-session](examples/agent-session/README.md).
+   - Next: token cost in metrics and CloudEvents, an OTLP/HTTP receiver.
    - Exit: one end-to-end example (agent session → compute + tokens → total).
 6. **M5: Snapshots** *(in progress)*. Pause, snapshot and restore events
    are in (M0).

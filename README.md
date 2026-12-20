@@ -30,14 +30,9 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 | Metrics | `mvmeter serve` (Prometheus, incremental) and `mvmeter export` (OTLP/HTTP), both over TLS with post-quantum key exchange, optional mTLS | [metrics](docs/metrics.md) |
 | Billing export | CloudEvents (`export --format cloudevents`, `--events-endpoint`), `--events-checkpoint` sends only new intervals | [cloudevents](docs/cloudevents.md) |
 | Dashboards | Grafana board for cost, idle spend, usage and ledger lag | [dashboards](dashboards/README.md) |
+| Tokens | `--spans` reads OpenTelemetry GenAI spans (OTLP/JSON), prices tokens per model, and joins them to sessions: `cost --by session` shows sandbox and token cost side by side; `mvmeter tokens` by model | [tokens](docs/tokens.md), [example](docs/examples/agent-session/README.md) |
 | Fleet | `mvmeter fleet pull \| cost \| reconcile \| nodes`: pulls every node's ledger from `serve` over HTTPS with a `seq` cursor, allocates VMM overhead, warm pools and idle capacity by policy, and reconciles against the cloud bill | [fleet](docs/fleet.md) |
 | Kubernetes | Helm chart (agent DaemonSet, exporter, ServiceMonitor, optional dashboard ConfigMap), container image, kind e2e in CI | [kubernetes](docs/kubernetes.md) |
-
-In progress, with library code on `main` but no CLI or docs yet:
-
-- **Token join**: reads token usage from OpenTelemetry GenAI spans and prices
-  it per model through the price model's `tokens` list, so a session's total
-  can include its model calls. Not yet exposed in `cost`.
 
 ## Why
 
@@ -108,6 +103,7 @@ sudo ./target/release/mvmeter-agent \
 mvmeter cost --by session --since 24h
 mvmeter idle --by tenant
 mvmeter idle --by session --since 24h --what-if pause=30s   # see docs/what-if.md
+mvmeter --spans spans.jsonl cost --by session               # compute + tokens, see docs/tokens.md
 ```
 
 Identity comes from a sidecar file the orchestrator writes before boot,
