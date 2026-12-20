@@ -1,0 +1,93 @@
+# Kubernetes
+
+The Helm chart in `deploy/helm/mvmeter` runs `mvmeter-agent` as a DaemonSet on
+the nodes that host microVMs, with `mvmeter serve` beside it exposing
+`/metrics` for Prometheus.
+
+```bash
+docker build -f deploy/Dockerfile -t ghcr.io/<you>/mvmeter:dev .
+helm install mvmeter deploy/helm/mvmeter -n mvmeter --create-namespace \
+  --set image.repository=ghcr.io/<you>/mvmeter --set image.tag=dev \
+  --set nodeSelector."node\.kubernetes\.io/kvm"=true \
+  --set serviceMonitor.enabled=true
+```
+
+Tagging `v*` builds and pushes `ghcr.io/<owner>/mvmeter` (workflow `image`).
+
+## What runs on each node
+
+| Container | Command | Runs as |
+| --- | --- | --- |
+| `agent` | `mvmeter-agent` | root, privileged (configurable) |
+| `exporter` | `mvmeter serve` on `:9464` | root uid, no capabilities, read-only rootfs |
+
+The VMMs themselves stay outside Kubernetes (or in whatever runs them); the
+agent only needs to see their cgroups and `/proc` entries. The pod uses:
+
+| Host path | Why | Value |
+| --- | --- | --- |
+| `/sys/fs/cgroup/firecracker` | jailer's per-VM cgroups (created empty if missing, mounted at `/host/sys/fs/cgroup/firecracker`) | `agent.firecracker.cgroupRoot` |
+| `/sys/fs/cgroup/cloud-hypervisor` | per-VMM cgroups | `agent.cloudHypervisor.cgroupRoot` |
+| `/run/mvmeter` | event socket, identity sidecars, Cloud Hypervisor event files | `agent.runDir` |
+| `/var/lib/mvmeter` | SQLite ledger (+ `-wal`/`-shm`), shared by both containers | `agent.dataDir` |
+| `/var/run/netns` | taps in per-VM network namespaces (`HostToContainer` propagation) | `agent.mountNetns` |
+
+`hostPID` is on because `cgroup.procs` lists host pids, and tap discovery
+reads their `/proc/<pid>/fdinfo`. `hostNetwork` (default on) lets the agent
+read taps in the host namespace from `/sys/class/net`, and puts `/metrics` on
+`<node IP>:9464`; pick another `exporter.port` if that clashes.
+
+Paths the orchestrator uses (socket, identity dir, events dir) are the same on
+the host and in the container. Cgroup roots are not: an explicit `cgroup` in a
+`notify` message must use the container path (`/host/sys/fs/cgroup/...`) or be
+left out so the agent derives it from the sandbox ID.
+
+The ledger lives on the node. Deleting or upgrading the pod keeps it, and a
+restarted agent picks up running VMs as partial starts.
+
+## Prometheus
+
+- prometheus-operator: `serviceMonitor.enabled=true`. Scrapes each pod through
+  the headless Service, sets `instance` to the node name and keeps the
+  ledger's own `node` label (`honorLabels`).
+- Annotation-based scrape configs: `podScrapeAnnotations=true`.
+- Labels on the series: `exporter.labels` (default `tenant,node,state`; see
+  [metrics.md](metrics.md) on cardinality).
+- Prices: put a price model under `exporter.priceModel` (rendered to a
+  ConfigMap) or point `exporter.existingPriceModelConfigMap` at one with a
+  `price-model.json` key.
+
+Each node reports only its own ledger, so sum across instances in queries:
+
+```promql
+sum by (tenant) (increase(mvmeter_cost_total[1d]))
+```
+
+## Hardening
+
+`agent.securityContext` defaults to `privileged: true`: the agent `setns`es
+into VM network namespaces, resets `memory.peak` in VM cgroups, and reads
+`/proc` of processes owned by the jailer's uid. If you don't need network
+accounting inside VM namespaces, this is a starting point (not yet covered by
+the e2e test):
+
+```yaml
+agent:
+  securityContext:
+    privileged: false
+    capabilities: {drop: [ALL], add: [SYS_PTRACE, DAC_READ_SEARCH, DAC_OVERRIDE]}
+```
+
+## End-to-end test
+
+`deploy/e2e/kind-e2e.sh` builds the image, starts a kind cluster, installs the
+chart (with the ServiceMonitor CRD), and on the kind node creates sandbox
+cgroups with plain processes in them, since kind has no KVM. It checks that
+the ledger and `/metrics` show them, that a pause sent with
+`mvmeter-agent notify` over the host event socket splits the interval, and
+that the ledger survives a pod restart. It needs a cgroup v2 host; CI runs it
+in the `kubernetes` workflow.
+
+```bash
+deploy/e2e/kind-e2e.sh          # KEEP=1 leaves the cluster up
+```
