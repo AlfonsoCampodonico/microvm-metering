@@ -18,9 +18,9 @@ use clap::{
 };
 use mvmeter_core::{
     whatif::{self, Policy},
-    CostRecord, PriceModel, Rollup, UsageInterval,
+    CostRecord, Identity, PriceModel, Rollup, TokenCost, TokenUsage, UsageInterval,
 };
-use mvmeter_export::{aggregate, cloudevents, otlp, prometheus, Accumulator, Dimension};
+use mvmeter_export::{aggregate, cloudevents, genai, otlp, prometheus, Accumulator, Dimension};
 use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
 
 #[derive(Parser)]
@@ -40,16 +40,47 @@ struct Cli {
     #[arg(long, global = true)]
     since: Option<String>,
 
+    /// OpenTelemetry trace data (OTLP/JSON, e.g. the Collector's file
+    /// exporter output) with GenAI spans. Their token usage is priced with
+    /// the model's `tokens` prices and joined to sandbox usage by session.
+    /// Repeat for several files; `-` reads stdin. See docs/tokens.md.
+    #[arg(long, global = true, value_name = "PATH")]
+    spans: Vec<PathBuf>,
+
+    /// Span or resource attributes that hold the session id, in order.
+    #[arg(
+        long,
+        global = true,
+        value_delimiter = ',',
+        default_value = "mvmeter.session,session.id,gen_ai.conversation.id"
+    )]
+    session_attrs: Vec<String>,
+
+    /// Span or resource attributes that hold the tenant, in order.
+    #[arg(
+        long,
+        global = true,
+        value_delimiter = ',',
+        default_value = "mvmeter.tenant,tenant.id"
+    )]
+    tenant_attrs: Vec<String>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Cost grouped by an identity field.
+    /// Cost grouped by an identity field. With --spans, model token cost
+    /// is joined in by session and shown next to sandbox cost.
     Cost {
         #[arg(long, value_enum, default_value_t = By::Session)]
         by: By,
+    },
+    /// Model token usage and cost from --spans, by model or identity.
+    Tokens {
+        #[arg(long, value_enum, default_value_t = TokensBy::Model)]
+        by: TokensBy,
     },
     /// Idle time and the compute spend it cost, grouped by an identity field.
     Idle {
@@ -246,6 +277,14 @@ impl By {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TokensBy {
+    Model,
+    Tenant,
+    Session,
+    Task,
+}
+
 fn main() -> anyhow::Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
@@ -355,10 +394,45 @@ fn main() -> anyhow::Result<()> {
             path,
         );
     }
-    let (intervals, costs) = load()?;
+    // `tokens` only borrows tenant and task from the ledger, so it runs
+    // without one.
+    let (intervals, costs) = if matches!(cli.cmd, Cmd::Tokens { .. })
+        && cli.ledger.as_os_str() != "-"
+        && !cli.ledger.exists()
+    {
+        (vec![], vec![])
+    } else {
+        load()?
+    };
+    let tokens = if cli.spans.is_empty() {
+        None
+    } else {
+        let keys = genai::Keys {
+            tenant: cli.tenant_attrs.clone(),
+            session: cli.session_attrs.clone(),
+            ..Default::default()
+        };
+        let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
+        Some(load_tokens(&cli.spans, &keys, cutoff, &intervals, &model)?)
+    };
+    if let Cmd::Tokens { by } = &cli.cmd {
+        let Some((usage, tcosts)) = &tokens else {
+            bail!("tokens needs --spans");
+        };
+        print_tokens(*by, usage, tcosts);
+        return Ok(());
+    }
+    if let (Cmd::Cost { by }, Some((usage, tcosts))) = (&cli.cmd, &tokens) {
+        return print_cost_with_tokens(*by, &intervals, &costs, usage, tcosts);
+    }
+    if tokens.is_some() && !matches!(cli.cmd, Cmd::Cost { .. }) {
+        bail!("--spans works with cost and tokens only");
+    }
 
     match &cli.cmd {
-        Cmd::Serve { .. } | Cmd::Import { .. } | Cmd::Fleet(_) => unreachable!(),
+        Cmd::Serve { .. } | Cmd::Import { .. } | Cmd::Fleet(_) | Cmd::Tokens { .. } => {
+            unreachable!()
+        }
         Cmd::Export {
             format,
             dims,
@@ -779,6 +853,209 @@ fn deliver(
         )
     })?;
     Ok(true)
+}
+
+/// Read token usage from span files, fill in identity from the sandbox
+/// intervals of the same session, and price it.
+fn load_tokens(
+    paths: &[PathBuf],
+    keys: &genai::Keys,
+    cutoff_ms: u64,
+    intervals: &[UsageInterval],
+    model: &PriceModel,
+) -> anyhow::Result<(Vec<TokenUsage>, Vec<TokenCost>)> {
+    let mut usage = vec![];
+    let mut seen = BTreeSet::new();
+    for p in paths {
+        let text = if p.as_os_str() == "-" {
+            std::io::read_to_string(std::io::stdin().lock())?
+        } else {
+            std::fs::read_to_string(p).with_context(|| format!("reading spans {}", p.display()))?
+        };
+        let (us, st) = genai::read(&text, keys, cutoff_ms)
+            .map_err(|e| anyhow::anyhow!("parsing spans {}: {e}", p.display()))?;
+        eprintln!(
+            "mvmeter: {}: {} spans, {} model calls ({} without a session, {} parent totals skipped)",
+            p.display(),
+            st.spans,
+            st.calls,
+            st.no_session,
+            st.rolled_up
+        );
+        usage.extend(us.into_iter().filter(|u| seen.insert(u.id.clone())));
+    }
+    join_identity(&mut usage, intervals);
+    let costs: Vec<TokenCost> = usage.iter().map(|u| model.price_tokens(u)).collect();
+    let unpriced: BTreeSet<&str> = usage
+        .iter()
+        .zip(&costs)
+        .filter(|(_, c)| !c.priced)
+        .map(|(u, _)| u.model.as_deref().unwrap_or("(no model)"))
+        .collect();
+    if !unpriced.is_empty() {
+        eprintln!(
+            "mvmeter: no token price for {}; counted at $0 (add them to \"tokens\" in --rates)",
+            unpriced.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok((usage, costs))
+}
+
+/// Model calls carry a session; the tenant and task they lack come from the
+/// sandbox intervals of that session.
+fn join_identity(usage: &mut [TokenUsage], intervals: &[UsageInterval]) {
+    let mut by_session: BTreeMap<&str, &Identity> = BTreeMap::new();
+    for i in intervals {
+        if let Some(s) = &i.identity.session {
+            by_session.entry(s).or_insert(&i.identity);
+        }
+    }
+    for u in usage {
+        let Some(id) = u
+            .identity
+            .session
+            .as_deref()
+            .and_then(|s| by_session.get(s))
+        else {
+            continue;
+        };
+        if u.identity.tenant.is_none() {
+            u.identity.tenant = id.tenant.clone();
+        }
+        if u.identity.task.is_none() {
+            u.identity.task = id.task.clone();
+        }
+    }
+}
+
+fn token_key(by: TokensBy, u: &TokenUsage) -> String {
+    match by {
+        TokensBy::Model => u.model.clone(),
+        TokensBy::Tenant => u.identity.tenant.clone(),
+        TokensBy::Session => u.identity.session.clone(),
+        TokensBy::Task => u.identity.task.clone(),
+    }
+    .unwrap_or_else(|| "(unattributed)".into())
+}
+
+#[derive(Default)]
+struct TokenRow {
+    calls: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+    cost: f64,
+}
+
+impl TokenRow {
+    fn add(&mut self, u: &TokenUsage, c: &TokenCost) {
+        self.calls += 1;
+        self.input += u.input_tokens;
+        self.cached += u.cache_read_tokens;
+        self.output += u.output_tokens;
+        self.cost += c.total();
+    }
+}
+
+fn print_tokens(by: TokensBy, usage: &[TokenUsage], costs: &[TokenCost]) {
+    let mut groups: BTreeMap<String, TokenRow> = BTreeMap::new();
+    let mut all = TokenRow::default();
+    for (u, c) in usage.iter().zip(costs) {
+        groups.entry(token_key(by, u)).or_default().add(u, c);
+        all.add(u, c);
+    }
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cost.total_cmp(&a.1.cost));
+    println!(
+        "{:<28} {:>7} {:>12} {:>12} {:>12} {:>12}",
+        "GROUP", "CALLS", "INPUT", "CACHE READ", "OUTPUT", "COST"
+    );
+    for (k, r) in rows
+        .iter()
+        .chain(std::iter::once(&("TOTAL".to_string(), all)))
+    {
+        println!(
+            "{:<28} {:>7} {:>12} {:>12} {:>12} {:>12}",
+            k,
+            r.calls,
+            r.input,
+            r.cached,
+            r.output,
+            usd(r.cost)
+        );
+    }
+}
+
+/// `cost --spans`: sandbox cost and model token cost side by side.
+fn print_cost_with_tokens(
+    by: By,
+    intervals: &[UsageInterval],
+    costs: &[CostRecord],
+    usage: &[TokenUsage],
+    tcosts: &[TokenCost],
+) -> anyhow::Result<()> {
+    let tby = match by {
+        By::Tenant => TokensBy::Tenant,
+        By::Session => TokensBy::Session,
+        By::Task => TokensBy::Task,
+        By::Sandbox | By::Node => {
+            bail!("token cost joins by session, so --spans works with --by session, tenant or task")
+        }
+    };
+    #[derive(Default)]
+    struct Row {
+        sandboxes: BTreeSet<String>,
+        rollup: Rollup,
+        tokens: TokenRow,
+    }
+    let mut groups: BTreeMap<String, Row> = BTreeMap::new();
+    for (i, c) in intervals.iter().zip(costs) {
+        let g = groups.entry(by.key(i)).or_default();
+        g.rollup.add(i, c);
+        g.sandboxes.insert(i.sandbox_id.clone());
+    }
+    for (u, c) in usage.iter().zip(tcosts) {
+        groups
+            .entry(token_key(tby, u))
+            .or_default()
+            .tokens
+            .add(u, c);
+    }
+    let total = |r: &Row| r.rollup.total + r.tokens.cost;
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    rows.sort_by(|a, b| total(&b.1).total_cmp(&total(&a.1)));
+    println!(
+        "{:<24} {:>9} {:>10} {:>12} {:>7} {:>11} {:>12} {:>12}",
+        "GROUP", "SANDBOXES", "WALL SECS", "SANDBOX", "CALLS", "TOKENS", "TOKEN COST", "TOTAL"
+    );
+    let (mut sb, mut tk) = (0.0, 0.0);
+    for (k, r) in &rows {
+        println!(
+            "{:<24} {:>9} {:>10.1} {:>12} {:>7} {:>11} {:>12} {:>12}",
+            k,
+            r.sandboxes.len(),
+            r.rollup.wall_secs,
+            usd(r.rollup.total),
+            r.tokens.calls,
+            r.tokens.input + r.tokens.output,
+            usd(r.tokens.cost),
+            usd(total(r))
+        );
+        sb += r.rollup.total;
+        tk += r.tokens.cost;
+    }
+    println!(
+        "{:<24} {:>9} {:>10} {:>12} {:>7} {:>11} {:>12} {:>12}",
+        "TOTAL",
+        "",
+        "",
+        usd(sb),
+        "",
+        "",
+        usd(tk),
+        usd(sb + tk)
+    );
+    Ok(())
 }
 
 fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
