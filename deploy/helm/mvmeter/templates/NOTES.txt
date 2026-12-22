@@ -18,8 +18,19 @@ Orchestrators on the node use these host paths:
 {{- with .Values.agent.eventSocket }}
   Event socket: {{ . }}
 {{- end }}
+{{- if .Values.agent.snapshotDirs }}
+  Snapshot directories: {{ join ", " .Values.agent.snapshotDirs }}
+{{- else }}
+  Snapshot directories: none (set agent.snapshotDirs to price snapshot files on the node)
+{{- end }}
 {{- if .Values.exporter.enabled }}
 
-Metrics: http://<node>:{{ .Values.exporter.port }}/metrics
+Metrics: {{ ternary "https" "http" .Values.exporter.tls.enabled }}://<node>:{{ .Values.exporter.port }}/metrics
+{{- if .Values.exporter.tls.enabled }}
+  {{- if .Values.exporter.tls.requireClientCert }}
+  Scrapers need a client certificate signed by the CA in Secret {{ .Values.exporter.tls.secretName }}.
+  {{- end }}
+{{- else }}
   kubectl -n {{ .Release.Namespace }} get --raw "/api/v1/namespaces/{{ .Release.Namespace }}/pods/$(kubectl -n {{ .Release.Namespace }} get pod -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=agent -o jsonpath='{.items[0].metadata.name}'):{{ .Values.exporter.port }}/proxy/metrics"
+{{- end }}
 {{- end }}

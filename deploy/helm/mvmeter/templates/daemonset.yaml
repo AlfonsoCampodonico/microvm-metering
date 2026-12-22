@@ -15,6 +15,16 @@
 {{- fail (printf "%s (%s) must be under agent.runDir (%s)" $name $p $run) }}
 {{- end }}
 {{- end }}
+{{- $mounts := list $run .Values.agent.dataDir }}
+{{- range .Values.agent.snapshotDirs }}
+{{- if or (not (hasPrefix "/" .)) (eq (clean .) "/") }}
+{{- fail (printf "agent.snapshotDirs: %q must be an absolute path other than /" .) }}
+{{- end }}
+{{- if has (clean .) $mounts }}
+{{- fail (printf "agent.snapshotDirs: %s is mounted already" .) }}
+{{- end }}
+{{- $mounts = append $mounts (clean .) }}
+{{- end }}
 {{- $prices := include "mvmeter.priceModelConfigMap" . }}
 {{- $tls := .Values.exporter.tls }}
 {{- if and $tls.enabled (not $tls.secretName) }}
@@ -107,6 +117,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: MVMETER_ROLLOVER
+              value: {{ .Values.agent.rollover | default "off" | quote }}
+            - name: MVMETER_RETAIN
+              value: {{ .Values.agent.retain | default "off" | quote }}
             {{- if $kata }}
             {{- with .Values.agent.kata }}
             - name: MVMETER_KATA_RUNTIME_CLASSES
@@ -125,6 +139,10 @@ spec:
             {{- end }}
             {{- if .tenantFromNamespace }}
             - name: MVMETER_TENANT_FROM_NAMESPACE
+              value: "true"
+            {{- end }}
+            {{- if .tenantNamespaceOnly }}
+            - name: MVMETER_TENANT_NAMESPACE_ONLY
               value: "true"
             {{- end }}
             {{- end }}
@@ -154,6 +172,13 @@ spec:
             - name: netns
               mountPath: /var/run/netns
               # Namespaces the orchestrator creates after the agent started.
+              mountPropagation: HostToContainer
+              readOnly: true
+            {{- end }}
+            {{- range $i, $dir := .Values.agent.snapshotDirs }}
+            - name: snapshots-{{ $i }}
+              mountPath: {{ clean $dir }}
+              # Volumes the host mounts there after the agent started.
               mountPropagation: HostToContainer
               readOnly: true
             {{- end }}
@@ -189,6 +214,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- if .Values.exporter.keepState }}
+            - name: MVMETER_STATE
+              value: {{ .Values.agent.dataDir }}/serve.state.json
+            {{- end }}
             {{- with .Values.exporter.instanceId }}
             - name: MVMETER_INSTANCE_ID
               value: {{ . | quote }}
@@ -263,6 +292,12 @@ spec:
         - name: netns
           hostPath:
             path: /var/run/netns
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- range $i, $dir := .Values.agent.snapshotDirs }}
+        - name: snapshots-{{ $i }}
+          hostPath:
+            path: {{ clean $dir }}
             type: DirectoryOrCreate
         {{- end }}
         {{- if $prices }}

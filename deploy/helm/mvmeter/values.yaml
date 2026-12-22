@@ -33,6 +33,10 @@ agent:
     # Extra pod labels copied onto intervals, comma-separated.
     podLabels: ""
     tenantFromNamespace: false
+    # Always use the namespace as the tenant and ignore tenantKeys. Whoever
+    # creates a pod chooses its annotations, so turn this on where namespaces
+    # belong to customers.
+    tenantNamespaceOnly: false
   # Host directory shared with the orchestrator: event socket, identity
   # sidecars and Cloud Hypervisor event files live under it.
   runDir: /run/mvmeter
@@ -40,12 +44,24 @@ agent:
   eventSocket: /run/mvmeter/events.sock
   # Identity sidecars (<sandbox_id>.json). Empty turns them off.
   identityDir: /run/mvmeter/identity
+  # Host directories snapshots are written to, e.g. [/srv/snap]. The agent
+  # measures the paths it gets in snapshot events, so it must see them at the
+  # same path. Each is mounted read-only. Without them, snapshot storage on
+  # the node is flagged snapshot_size_unknown and not priced.
+  snapshotDirs: []
   # Host directory holding the interval ledger and the agent's checkpoint
   # (<ledger>.open.json, used to meter the time the pod was down). SQLite in
   # WAL mode keeps -wal and -shm files beside it, so both containers mount it
   # writable. Keep it on the node's persistent disk.
   dataDir: /var/lib/mvmeter
   ledgerFile: intervals.db
+  # Close and reopen intervals open this long, so long-lived sandboxes show
+  # up in the ledger while they run. "off" turns it off.
+  rollover: 1h
+  # Delete sandboxes from the ledger once all their intervals are this old,
+  # e.g. 90d. Keep it well above the longest time the exporter or the fleet
+  # aggregator can be down. "off" keeps everything.
+  retain: "off"
   # Mount the host's /var/run/netns so taps in per-VM namespaces (jailer
   # --netns) can be read.
   mountNetns: true
@@ -74,6 +90,10 @@ exporter:
   # Cloud instance ID on /v1/node, to match bill lines. Read from the DMI
   # asset tag on AWS Nitro when empty.
   instanceId: ""
+  # Keep the counters in <agent.dataDir>/serve.state.json, so a restarted
+  # exporter carries on instead of re-reading the whole ledger, and counters
+  # don't drop when agent.retain deletes old intervals.
+  keepState: true
   # HTTPS for /metrics and the fleet API. The Secret holds tls.crt, tls.key
   # and ca.crt (cert-manager's layout); ca.crt verifies client certs.
   tls:
