@@ -66,6 +66,8 @@ One node's `serve` shows that node. For all of them, run it on the fleet store
 mvmeter --ledger /var/lib/mvmeter/fleet.db --rates prices.json serve
 ```
 
+In the Helm chart that is `fleet.ui.enabled`.
+
 That is each sandbox's own cost. Shared cost such as warm pools and idle nodes
 is only in `mvmeter fleet cost`.
 

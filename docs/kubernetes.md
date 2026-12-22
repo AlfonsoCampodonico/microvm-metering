@@ -92,18 +92,32 @@ sum by (tenant) (increase(mvmeter_cost_total[1d]))
 
 ## Cost page
 
-`exporter.ui.enabled=true` turns on the operator's [cost page](ui.md). It lists
-every tenant and has no login, so it gets a port of its own on `127.0.0.1` and
-is not on the Service. Each pod shows its own node:
+The operator's [cost page](ui.md) lists every tenant and has no login, so in
+the chart it only listens on a pod's `127.0.0.1`, is not on a Service, and is
+off by default. Open it with `kubectl port-forward`. The names below are for a
+release called `mvmeter` in the namespace `mvmeter`.
+
+**All nodes**, if you run the [fleet aggregator](#tls-and-the-fleet-aggregator):
+set `fleet.ui.enabled=true`. The page runs beside the aggregator, reads its
+`fleet.db` and uses the exporter's price model:
+
+```bash
+kubectl -n mvmeter port-forward deploy/mvmeter-fleet 9465   # then open http://127.0.0.1:9465
+```
+
+**One node**, with nothing else to set up: set `exporter.ui.enabled=true` and
+pick the pod on the node you want to see:
 
 ```bash
 kubectl -n mvmeter get pod -o wide -l app.kubernetes.io/component=agent
 kubectl -n mvmeter port-forward pod/<pod> 9465   # then open http://127.0.0.1:9465
 ```
 
-With `hostNetwork` (the default) `127.0.0.1` is the node's own loopback, so
+With `hostNetwork` (the default) the agent pod's `127.0.0.1` is the node's, so
 other processes and `hostNetwork` pods on that node can open the page too.
-`exporter.ui.port` changes the port if 9465 is taken on the node.
+`exporter.ui.port` changes the port if 9465 is taken on the node. The
+aggregator's pod has a network of its own, so `fleet.ui` doesn't have this
+problem.
 
 ## TLS and the fleet aggregator
 

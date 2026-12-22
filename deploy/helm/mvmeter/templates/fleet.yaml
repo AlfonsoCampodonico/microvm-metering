@@ -5,6 +5,8 @@
 {{- if not .Values.fleet.clientCertSecretName }}
 {{- fail "fleet.enabled needs fleet.clientCertSecretName" }}
 {{- end }}
+{{- $ui := .Values.fleet.ui }}
+{{- $prices := include "mvmeter.priceModelConfigMap" . }}
 {{- $name := printf "%s-fleet" (include "mvmeter.fullname" .) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -44,6 +46,10 @@ spec:
       labels:
         {{- include "mvmeter.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: fleet
+      {{- if and $ui.enabled .Values.exporter.priceModel }}
+      annotations:
+        checksum/prices: {{ toJson .Values.exporter.priceModel | sha256sum }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -54,6 +60,24 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $ui.enabled }}
+      initContainers:
+        # Creates fleet.db on the first start, so the page has one to open.
+        - name: store
+          image: {{ include "mvmeter.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/mvmeter]
+          args: [fleet, --store=/var/lib/mvmeter/fleet.db, nodes]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            {{- toYaml $ui.resources | nindent 12 }}
+          volumeMounts:
+            - name: store
+              mountPath: /var/lib/mvmeter
       {{- end }}
       containers:
         - name: fleet
@@ -84,7 +108,40 @@ spec:
             - name: tls
               mountPath: /etc/mvmeter/tls
               readOnly: true
+        {{- if $ui.enabled }}
+        - name: ui
+          image: {{ include "mvmeter.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/mvmeter]
+          args:
+            - --ledger=/var/lib/mvmeter/fleet.db
+            {{- if $prices }}
+            - --rates=/etc/mvmeter/prices/price-model.json
+            {{- end }}
+            - serve
+            - --listen=127.0.0.1:{{ $ui.port }}
+            - --no-fleet-api
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            {{- toYaml $ui.resources | nindent 12 }}
+          volumeMounts:
+            - name: store
+              mountPath: /var/lib/mvmeter
+            {{- if $prices }}
+            - name: prices
+              mountPath: /etc/mvmeter/prices
+              readOnly: true
+            {{- end }}
+        {{- end }}
       volumes:
+        {{- if and $ui.enabled $prices }}
+        - name: prices
+          configMap:
+            name: {{ $prices }}
+        {{- end }}
         - name: store
           persistentVolumeClaim:
             claimName: {{ $name }}

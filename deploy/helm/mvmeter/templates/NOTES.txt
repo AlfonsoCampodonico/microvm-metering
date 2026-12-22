@@ -40,3 +40,8 @@ Cost page (one node's usage): pick the pod on that node, then open http://127.0.
   kubectl -n {{ .Release.Namespace }} port-forward pod/<pod> {{ .Values.exporter.ui.port }}
 {{- end }}
 {{- end }}
+{{- if and .Values.fleet.enabled .Values.fleet.ui.enabled }}
+
+Cost page (all nodes): run this, then open http://127.0.0.1:{{ .Values.fleet.ui.port }}
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "mvmeter.fullname" . }}-fleet {{ .Values.fleet.ui.port }}
+{{- end }}

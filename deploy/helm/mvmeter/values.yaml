@@ -142,6 +142,15 @@ fleet:
   # exporters' serving certs).
   clientCertSecretName: ""
   extraArgs: []
+  # Cost page for all nodes (docs/ui.md), priced with exporter.priceModel. It
+  # shows every tenant and has no login, so it listens on the pod's 127.0.0.1
+  # only: open it with kubectl port-forward.
+  ui:
+    enabled: false
+    port: 9465
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 256Mi}
   persistence:
     size: 10Gi
     storageClassName: ""
