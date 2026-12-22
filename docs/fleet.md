@@ -23,7 +23,9 @@ after it.
 
 - **Nothing to lose on the node.** If the aggregator is down for a day, the
   rows wait in the node's ledger and the next pull catches up (`--max-pages`
-  per round, so one node far behind doesn't starve the rest).
+  per round, so one node far behind doesn't starve the rest). If the nodes
+  prune their ledgers (`--retain`), the period must exceed the longest time the
+  aggregator can be down.
 - **Nothing counted twice.** `interval_id` is unique in the fleet store and
   a page is stored in the same transaction as the cursor that follows it.
   Re-pulling, restarting mid-page or replaying a node's ledger adds nothing.
@@ -59,9 +61,10 @@ mvmeter --ledger /var/lib/mvmeter/intervals.db serve \
   on AWS Nitro instances. Elsewhere, pass `--instance-id` (or
   `MVMETER_INSTANCE_ID`). It is only used to match bill lines.
 - The intervals carry tenant, session and task IDs. Serve them over mutual
-  TLS (`--tls-client-ca`) and give the aggregator a client certificate, or
-  turn the API off with `--no-fleet-api` on nodes that should only expose
-  metrics.
+  TLS (`--tls-client-ca`) and give the aggregator a client certificate. The
+  API is on by default only then, or when `--listen` is a loopback address.
+  Elsewhere `serve` answers 404 on both paths unless you pass `--fleet-api`.
+  `--no-fleet-api` turns it off everywhere.
 
 ## Aggregator: `mvmeter fleet pull`
 

@@ -22,13 +22,17 @@ sandbox ID and its cgroup. Everything runtime-specific lives here.
   tree with inotify: a new directory is a new sandbox; `populated 1` in its
   `cgroup.events` is start; `populated 0` is stop. The kernel raises a modify
   event on each flip, so there is no polling and no sampling gap.
+  If the kernel drops events (a full inotify queue), the adapter rescans the
+  tree.
   `frozen 1` while populated is a pause through the cgroup freezer, and
   `frozen 0` is the resume.
 - *Event socket (implemented).* Firecracker pauses, resumes, snapshots and
   restores over its API socket without touching cgroups or emitting any
   event. The orchestrator that makes the call sends one JSON line to
   `/run/mvmeter/events.sock` (or runs `mvmeter-agent notify <id> pause`).
-  Push, not poll: a 200 ms pause is as exact as a 2 hour one.
+  Push, not poll: a 200 ms pause is as exact as a 2 hour one. An
+  `at_ms` more than 5 seconds in the future is refused, a line may be at most
+  64 KiB, and up to 256 connections are open at once.
 - *Cloud Hypervisor (implemented).* Each VMM writes its lifecycle to an
   `--event-monitor` file, `<events-dir>/<id>.events`, which the adapter
   follows with inotify. `vm.booting` is start; `vm.paused`, `vm.resumed`,
@@ -62,26 +66,32 @@ cases are kept, not dropped, and flagged:
 | `agent_restart` | The time the agent was down, metered from the checkpoint; memory peaks are not known for it |
 | `missed_stop` | With `agent_restart`: the sandbox stopped while the agent was down; CPU is complete, wall time is not |
 | `mem_peak_lifetime` | The cgroup's `memory.peak` could not be reset, so the peak covers the sandbox's whole life, not just this interval |
+| `alloc_unknown` | No vCPU or memory size was known (no sidecar and no cgroup limits), so that part of the interval costs 0 |
 | `identity_missing` | Kata: the pod carries no tenant annotation or label |
 | `vmm_exited` | A snapshot-only interval: the VMM is gone and only snapshot storage is metered (see [snapshots](snapshots.md)) |
 | `snapshot_size_unknown` | A `snapshotted` interval with no known size, so storage is unpriced |
 
 ### Stop and restart
 
-On SIGTERM or SIGINT (or when an adapter stops) the agent closes every open
-interval at one instant, flagged `agent_shutdown`, and then writes a
-checkpoint, `<ledger>.open.json` by default (`--checkpoint` moves it,
-`--checkpoint none` turns it off). For each sandbox it holds the counters the
-interval closed at, the state, the cgroup and its inode, the identity and
-the adapter's metadata.
+The agent keeps a checkpoint of what is open, `<ledger>.open.json` by default
+(`--checkpoint` moves it, `--checkpoint none` turns it off). For each sandbox
+it holds the last counters read, the state, the cgroup and its inode, the
+identity and the adapter's metadata. It is rewritten within 2 seconds of any
+change and every 60 seconds otherwise, so it is there after a crash or a
+SIGKILL too.
 
-The next run reads the checkpoint once and deletes it. Then:
+On SIGTERM or SIGINT (or when an adapter stops) the agent closes every open
+interval at one instant, flagged `agent_shutdown`, and writes the checkpoint a
+last time.
+
+The next run picks up from the checkpoint:
 
 - A carried sandbox reported as already running (`partial_start`) in the
   same cgroup gets one interval for the gap, from the stop to now, in the
   state it was last seen in, flagged `agent_restart`. Its next interval
   starts where the gap ends and is not flagged `partial_start`, because
-  nothing is missing.
+  nothing is missing. The state survives as well: a VM paused over the
+  Firecracker API before the restart stays paused.
 - A carried sandbox whose cgroup is still there but empty stopped while the
   agent was down: a zero-length interval with its remaining CPU and IO,
   flagged `agent_restart` and `missed_stop`.
@@ -95,14 +105,34 @@ The next run reads the checkpoint once and deletes it. Then:
 Restarting the agent never double counts: each gap starts where the flushed
 interval ended, and empty cgroups that exist at startup are otherwise
 treated as already metered. Interval sequence numbers continue across
-restarts, so interval IDs stay unique. SIGKILL, a crash or a host reboot
-skip the flush: the open intervals since the last transition are lost, and
-the next run starts them as `partial_start`.
+restarts, so interval IDs stay unique. After a crash or SIGKILL the gap starts
+at the last checkpoint, and what happened in between is in the gap's counters.
+A host reboot ends every cgroup, so the open intervals are closed at the last
+checkpoint.
+
+Billing rounds up and applies minimums to a stretch, not to the pieces a
+restart cuts it into: an interval that continues an earlier one in the same
+state carries `run_start_ms`, the start of the whole stretch.
+
+### Long-lived sandboxes
+
+A sandbox that runs for days would show up in the ledger only when it stops.
+`--rollover` (default `1h`, `off` turns it off) closes and reopens intervals
+that have been open that long. The pieces carry `run_start_ms`, so they are
+billed as one.
+
+### When the ledger can't be written
+
+A full disk or a locked database does not stop metering. Intervals wait in
+memory and in the checkpoint, and the agent retries every 5 seconds. Beyond
+50,000 waiting intervals the oldest are written to the agent's log as JSON
+lines, which `mvmeter import` reads.
 
 **Identity.** The orchestrator stamps tenant, session and task. On raw
 Firecracker that is a sidecar JSON file per jailer ID, which also carries the
 allocated vCPUs, memory and tap device. Without one, the collector falls back
-to `cpu.max` and `memory.max`. Later: Firecracker MMDS and pod annotations.
+to `cpu.max` and `memory.max`. For Kata pods it comes from pod annotations and
+labels ([kata.md](kata.md)). Later: Firecracker MMDS.
 
 **Ledger.** JSON lines or SQLite on one node, picked by the `--ledger` path
 (see [ledger.md](ledger.md)); the fleet store is the same schema. Cost
@@ -117,8 +147,8 @@ against the cloud bill. See [fleet.md](fleet.md).
 
 **Exporters.** The `mvmeter` CLI: Prometheus and OTLP metrics
 ([metrics.md](metrics.md)) and one CloudEvent per interval for billing
-systems ([cloudevents.md](cloudevents.md)). Planned: a token join against
-OTel GenAI spans keyed on session ID.
+systems ([cloudevents.md](cloudevents.md)). With `--spans`, model token cost
+from OTel GenAI spans is joined in by session ID ([tokens.md](tokens.md)).
 
 ## What the CPU number means
 
@@ -130,4 +160,7 @@ an open question on the roadmap.
 ## Budget
 
 The agent sleeps in `read(2)` on an inotify fd and does a handful of small
-file reads per lifecycle event. Target: well under 1% CPU on a busy node.
+file reads per lifecycle event. Three things run on a timer: the idle sampler
+(`--idle-sample`, 1 s), the checkpoint's counter reading (60 s) and the check
+of snapshot sizes (30 s). None of them decides when an interval starts or
+stops. Target: well under 1% CPU on a busy node.

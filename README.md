@@ -16,8 +16,8 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 | Collectors | CPU user/system/throttled, memory peak, swap, IO bytes and ops, OOM kills, tap bytes and packets, pod overhead | [collectors](docs/collectors.md) |
 | Snapshots | Snapshot storage held from `snapshot` until restore, `discard` or deletion, also after the VMM exits: allocated bytes of its files on the node, plus a reported size in object storage (S3), each at its own rate; checkpoints with no VM metered on their own | [snapshots](docs/snapshots.md) |
 | Idle sampler | Per-VM idle stretches sampled in the agent (`--idle-sample 1s`, `--idle-below 5`) | [collectors](docs/collectors.md#idle-sampler) |
-| Ledger | SQLite by default (`/var/lib/mvmeter/intervals.db`), JSON lines optional, `mvmeter import` between them | [ledger](docs/ledger.md) |
-| Shutdown | SIGTERM/SIGINT flush, plus a checkpoint so a restarted agent meters the gap (`agent_restart`, `missed_stop`) | [ledger](docs/ledger.md) |
+| Ledger | SQLite by default (`/var/lib/mvmeter/intervals.db`), JSON lines optional, `mvmeter import` between them, optional retention (`--retain`, `mvmeter prune`) | [ledger](docs/ledger.md) |
+| Restarts | A checkpoint kept up to date while the agent runs, plus a SIGTERM/SIGINT flush, so a stopped or killed agent meters the gap when it comes back (`agent_restart`, `missed_stop`) | [architecture](docs/architecture.md#stop-and-restart) |
 | Pricing | Price model: per-node rate cards, rounding, minimums, per-tenant adjustments; overhead and snapshot storage as their own cost components | [data model](docs/data-model.md#price-model) |
 | What-if | `idle --what-if pause=30s\|snapshot=5m`: one measured figure for sampled runs, a low/high range otherwise | [what-if](docs/what-if.md) |
 | Metrics | `mvmeter serve` (Prometheus, incremental) and `mvmeter export` (OTLP/HTTP), both over TLS with post-quantum key exchange, optional mTLS | [metrics](docs/metrics.md) |
@@ -25,7 +25,7 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 | Dashboards | Grafana board for cost, idle spend, usage, token spend and ledger lag | [dashboards](dashboards/README.md) |
 | Tokens | `--spans` reads OpenTelemetry GenAI spans (OTLP/JSON), prices tokens per model, and joins them to sessions: `cost --by session` shows sandbox and token cost side by side; `mvmeter tokens` by model; token metrics in `export`/`serve` and token CloudEvents. Spans come from a file for now | [tokens](docs/tokens.md), [example](docs/examples/agent-session/README.md) |
 | Fleet | `mvmeter fleet pull \| cost \| reconcile \| nodes`: pulls every node's ledger from `serve` over HTTPS with a `seq` cursor, allocates VMM overhead, warm pools and idle capacity by policy, and reconciles against the cloud bill | [fleet](docs/fleet.md) |
-| Kubernetes | Helm chart (agent DaemonSet, exporter, ServiceMonitor, optional dashboard ConfigMap), container image, kind e2e in CI | [kubernetes](docs/kubernetes.md) |
+| Kubernetes | Helm chart (agent DaemonSet, exporter, ServiceMonitor, optional dashboard ConfigMap), container image, kind e2e (started by hand) | [kubernetes](docs/kubernetes.md) |
 
 ## Why
 
@@ -56,9 +56,9 @@ their own fleets have no open-source equivalent. More in
 Cloud Hypervisor and Kata follow the same model with their own start and
 stop signals (event-monitor files, pod cgroups plus the pod watch).
 
-No polling: the kernel raises an inotify event when a cgroup's `populated`
-flag flips, so start and stop times are exact and the final counters are read
-while the cgroup still exists. Details in [docs/architecture.md](docs/architecture.md).
+Start and stop are not polled: the kernel raises an inotify event when a
+cgroup's `populated` flag flips, so the times are exact and the final counters
+are read while the cgroup still exists. Details in [docs/architecture.md](docs/architecture.md).
 
 The unit of measurement is a **usage interval**: one sandbox, in one state,
 between two lifecycle events. Cost is always derived from intervals, so
@@ -152,7 +152,8 @@ mvmeter export --events-checkpoint /var/lib/mvmeter/events.checkpoint.json \
 
 Both speak HTTPS: `serve --tls-cert/--tls-key` (add `--tls-client-ca` for
 mutual TLS) and `export --client-cert/--client-key`. TLS uses rustls with
-X25519MLKEM768 post-quantum key exchange. A Grafana board for these metrics is
+X25519MLKEM768 post-quantum key exchange. Beyond loopback, `serve` exposes the
+fleet aggregator's API only with `--tls-client-ca` or `--fleet-api`. A Grafana board for these metrics is
 in [dashboards/](dashboards/README.md).
 
 On Kubernetes, the Helm chart runs the agent as a DaemonSet with `serve` beside
@@ -175,7 +176,7 @@ kind e2e, and [docs/try-it.md](docs/try-it.md) for the full walkthrough.
 | `crates/mvmeter-export` | Metric aggregation, Prometheus text, OTLP JSON and CloudEvents |
 | `crates/mvmeter-store` | Interval ledgers: JSON lines and SQLite |
 | `crates/mvmeter-fleet` | Fleet aggregator: pull node ledgers, allocation policies, bill reconciliation |
-| `crates/mvmeter` | CLI: `cost`, `idle`, `tokens`, `intervals`, `export`, `serve`, `import`, `fleet` |
+| `crates/mvmeter` | CLI: `cost`, `idle`, `tokens`, `intervals`, `export`, `serve`, `import`, `prune`, `fleet` |
 | `dashboards/` | Grafana dashboard for the Prometheus metrics |
 | `deploy/` | Dockerfile, Helm chart, kind e2e script |
 | `spec/` | Usage-interval JSON Schema, usable without the agent |

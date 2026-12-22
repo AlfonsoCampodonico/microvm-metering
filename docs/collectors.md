@@ -2,8 +2,9 @@
 
 The agent reads counters at lifecycle boundaries (start, pause, resume,
 snapshot, restore, stop). Each interval stores the difference between the
-reading that opened it and the reading that closed it. The only periodic
-read is the optional idle sampler below, and it changes no counter.
+reading that opened it and the reading that closed it. The periodic
+reads (the optional idle sampler below, and one a minute for the restart
+checkpoint) change no counter.
 
 ## cgroup v2
 

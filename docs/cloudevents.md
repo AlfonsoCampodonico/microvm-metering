@@ -91,7 +91,8 @@ may be added at any time; ignore the ones you don't know.
   `vcpu_alloc × duration` while `running` and 0 when paused or snapshotted
   (they hold no vCPUs). `cpu_idle_seconds` is allocated minus used, floored
   at 0. `memory_allocated_gib_seconds` is `mem_alloc_bytes` in GiB × duration
-  in every state. `net_egress_bytes` repeats `resources.net_tx_bytes`.
+  while running or paused, and 0 when snapshotted (nothing is held in
+  memory). `net_egress_bytes` repeats `resources.net_tx_bytes`.
 - **`cost`**: the interval priced with `--rates` (see
   [data-model.md](data-model.md)). `total` is compute + memory + storage +
   egress + overhead + snapshot; `idle_compute` is the part of `compute` spent idle, not
@@ -171,7 +172,10 @@ window instead:
 
 The window has to be shorter than the receiver's deduplication window, and
 longer than the gap between runs plus any delay before intervals land in the
-ledger.
+ledger. Intervals can land late: after the agent was down, or the ledger could
+not be written, they carry the time they happened, which can be before the
+window. `--events-checkpoint` goes by the order they were written and doesn't
+miss them.
 
 ## OpenMeter
 

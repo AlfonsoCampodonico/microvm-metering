@@ -7,8 +7,8 @@
 OpenTelemetry backend. It reads the ledger, prices it with the price model
 (`--rates`), groups it by the labels you choose, and emits cumulative
 counters. `serve` keeps running totals and reads only intervals added since
-the last scrape (see [ledger.md](ledger.md#how-serve-reads)); everything it
-holds can be rebuilt from the ledger, so it can restart freely.
+the last scrape (see [ledger.md](ledger.md#how-serve-reads)). A restart
+rebuilds them from the ledger, or from `--state` if old intervals are pruned.
 
 ## Prometheus
 
@@ -154,7 +154,8 @@ time() - mvmeter_ledger_last_interval_end_timestamp_seconds > 900
 ## Caveats
 
 - Counters come from closed intervals, so a sandbox shows up when its
-  interval ends, not while it runs.
+  interval ends: at the next lifecycle event, or after the agent's
+  `--rollover` (1 hour by default) while it keeps running.
 - Changing the price model re-prices history: cost counters jump up or down
   once. `increase()` treats a drop as a reset.
 - `--since` is refused by `serve`, because a sliding window would make

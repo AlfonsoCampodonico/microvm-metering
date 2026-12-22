@@ -31,7 +31,7 @@ reads only the window), `(sandbox_id, start_ms)` and `session`.
 
 - Writing an interval whose `interval_id` is already stored is a no-op, so
   replays and re-imports never double count.
-- `seq` only grows. `mvmeter serve` remembers the last `seq` it read and asks
+- `seq` only grows, also when the newest rows are deleted. `mvmeter serve` remembers the last `seq` it read and asks
   only for newer rows on each scrape.
 - A `meta` table holds a random `ledger_id`, created with the file. The
   fleet aggregator keys its cursors by it ([fleet.md](fleet.md)).
@@ -54,7 +54,29 @@ sqlite3 /var/lib/mvmeter/intervals.db \
 mvmeter --ledger /var/lib/mvmeter/intervals.db import /var/lib/mvmeter/intervals.jsonl
 ```
 
-Safe to re-run: intervals already in the database are skipped.
+Safe to re-run: intervals already in the database are skipped. Lines that are
+not intervals are reported and skipped, and the command then exits non-zero.
+
+### Retention
+
+The ledger keeps everything by default. To cap it:
+
+```bash
+mvmeter-agent --retain 90d ...                                    # hourly, in the agent
+mvmeter --ledger /var/lib/mvmeter/intervals.db prune --older-than 90d   # once, by hand
+```
+
+Both delete whole sandboxes, and only once all of a sandbox's intervals are
+that old, so billing minimums of the remaining ones don't move. Before turning
+it on:
+
+- Keep the period well above the longest time the fleet aggregator, or whatever
+  reads `--events-checkpoint`, can be down. Rows deleted before they were read
+  are gone.
+- Run `serve` with `--state`, or its counters drop after a restart.
+
+SQLite reuses the freed space, but the file does not shrink. JSON-lines ledgers
+are not pruned; rotate them.
 
 ## How `serve` reads
 
@@ -64,8 +86,16 @@ JSONL) and prices just those, so a scrape costs the same on a day-old ledger
 as on a year-old one. On a 200,000-interval ledger, a scrape went from about
 0.33 s (full re-read and re-price) to about 1 ms after the first.
 
-If a JSONL ledger is truncated or replaced (rotated), `serve` notices, drops
-its totals and recounts from the top. Restarting `serve` also recounts.
+If the ledger is replaced (a JSONL file truncated or rotated, a SQLite file
+deleted and recreated), `serve` notices, drops its totals and recounts from
+the top.
+
+Restarting `serve` also recounts, unless it runs with `--state FILE` (or
+`MVMETER_STATE`): the totals are then saved about once a minute together with
+the `seq` they belong to, and a restart carries on from there. The file is only
+used with the same ledger, price model and labels. After a change to any of
+them `serve` says so and counts the ledger from the start, which no longer
+includes what was pruned.
 `--since` is still refused for `serve`, since a sliding window would make
 counters go down.
 

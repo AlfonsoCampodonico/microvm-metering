@@ -66,6 +66,11 @@ Every interval also gets the labels `k8s.namespace`, `k8s.pod` and
 `--tenant-from-namespace` uses the namespace as the tenant when no tenant key
 is set. Intervals with no tenant carry the `identity_missing` flag.
 
+**Whoever creates a pod chooses its annotations and labels**, so a tenant key
+is only as trustworthy as they are. Where namespaces belong to customers, use
+`--tenant-namespace-only`: the tenant is always the namespace, and tenant keys
+are ignored.
+
 Identity is taken when the sandbox starts; later label changes do not move
 usage that is already metered.
 
@@ -131,7 +136,8 @@ rules:
 Every flag also reads an environment variable: `MVMETER_KUBE_CGROUP_ROOT`,
 `MVMETER_KUBE_API`, `MVMETER_KATA_RUNTIME_CLASSES`, `MVMETER_KATA_HANDLERS`,
 `MVMETER_TENANT_KEYS`, `MVMETER_SESSION_KEYS`, `MVMETER_TASK_KEYS`,
-`MVMETER_POD_LABELS`, `MVMETER_TENANT_FROM_NAMESPACE`.
+`MVMETER_POD_LABELS`, `MVMETER_TENANT_FROM_NAMESPACE`,
+`MVMETER_TENANT_NAMESPACE_ONLY`.
 
 Outside a cluster, `kubectl proxy` and `--kube-api http://127.0.0.1:8001`
 work for trying it on one node.
@@ -142,11 +148,13 @@ work for trying it on one node.
   running Kata pods are reported at once as partial starts, and the gap
   since the last run is metered from the checkpoint.
 - **Metadata late.** A pod cgroup that fills before its pod shows up in the
-  watch waits up to 60 seconds for it, keeping the cgroup's start time. If it
-  never shows up, it is not metered and a warning is logged.
+  watch waits for it, keeping the cgroup's start time, with one warning after
+  60 seconds. If the pod stops first, its usage is kept for an hour and written
+  once the metadata arrives.
 - **API outages.** The watch resumes from its last version, lists again when
   that version has expired (HTTP 410), and backs off up to 30 seconds on
-  errors. Cgroup timing does not depend on the API, but new pods wait for
-  their metadata.
+  errors. Cgroup timing does not depend on the API: pods that start during an
+  outage are metered from their real start once it is over. A RuntimeClass
+  lookup that fails is retried, not taken as "not Kata".
 - **Short pods.** A pod that starts and stops between two looks is still
   metered (`missed_start`), as for Firecracker.

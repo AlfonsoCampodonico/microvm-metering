@@ -50,7 +50,8 @@ still open.
      `overhead` component. See [kata.md](kata.md).
    - Done: container image, Helm chart (DaemonSet, exporter, ServiceMonitor,
      `kata` values and RBAC, optional Grafana dashboard ConfigMap), kind e2e
-     with a fake Kata RuntimeClass in CI ([kubernetes.md](kubernetes.md)).
+     with a fake Kata RuntimeClass, started by hand
+     ([kubernetes.md](kubernetes.md)).
    - To do: a check on a real Kata node.
    - Exit: runs as a DaemonSet with a Helm chart.
 5. **M4: Token join and v0.1** *(built; v0.1.0 tagged)*. Join OTel GenAI spans by
@@ -84,8 +85,9 @@ still open.
       orchestrator API?
 - [ ] Guest-side vs host cgroup idle. Balloon devices and steal time may skew
       `active_ratio`.
-- [ ] `memory.peak` is a lifetime high-water mark; per-interval peaks need a
-      reset (writable `memory.peak` on Linux 6.12+) at each boundary.
+- [x] Per-interval memory peaks: the agent resets `memory.peak` at each
+      boundary on Linux 6.12+, and flags `mem_peak_lifetime` on older kernels
+      ([collectors.md](collectors.md)).
 - [ ] Disk usage: rootfs and overlay growth per sandbox.
 
 ## Risks

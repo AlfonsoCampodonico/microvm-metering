@@ -91,10 +91,13 @@ Where each resource comes from, and its caveats, is in
 | `default` | Rate card for any node not listed in `nodes`. |
 | `rate_cards` | Extra rate cards, one per `node_type`. |
 | `nodes` | Node name → `node_type`, to price mixed fleets. |
-| `billing.granularity_secs` | Round each interval up to a multiple of this. `0` bills exact milliseconds. |
+| `billing.granularity_secs` | Round each interval up to a multiple of this. `0` bills exact milliseconds. Intervals that continue one another (`run_start_ms`) are rounded as one. |
 | `billing.minimum_secs` | Minimum billable seconds, applied to each sandbox's earliest interval. |
 | `billing.exclude_overhead` | `true` leaves pod overhead unpriced. Default `false`: priced as the `overhead` component. |
 | `adjustments` | Discounts or markups: `{name, match: {tenant, node, runtime, labels}, multiplier}`. All set fields must match; matching multipliers compound. |
+
+Unknown fields are errors, so a misspelled `minimum_sec` is refused instead of
+ignored. So are negative prices and two rate cards with the same `node_type`.
 
 The idle share of compute always comes from the measured active ratio, so
 rounding and minimums never make a sandbox look busier than it was.

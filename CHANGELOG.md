@@ -5,6 +5,68 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- **Price models are strict.** Unknown fields, negative prices and duplicate
+  node types are errors. A typo such as `minimum_sec` used to be ignored.
+- **The fleet API is off by default beyond loopback.** `serve` answers
+  `/v1/node` and `/v1/intervals` only on a loopback address, with
+  `--tls-client-ca`, or with `--fleet-api`.
+- **Long intervals are split every hour** (`--rollover`, `off` to disable), so
+  a running sandbox shows up in the ledger. The pieces carry `run_start_ms` and
+  are billed as one stretch.
+- Intervals with no known vCPU or memory size carry a new `alloc_unknown` flag.
+- CloudEvents report `memory_allocated_gib_seconds` as 0 for `snapshotted`
+  intervals.
+- `mvmeter import` exits non-zero when it skipped lines.
+- An event with an `at_ms` more than 5 seconds in the future is refused.
+
+### Added
+
+- Agent: `--rollover`, `--retain` (delete old sandboxes from the SQLite
+  ledger, off by default) and `--tenant-namespace-only` (Kata: ignore tenant
+  annotations, which pod authors choose).
+- CLI: `mvmeter prune --older-than`, `serve --state` (counters survive a
+  restart and pruning) and `serve --fleet-api`.
+- Chart: `agent.snapshotDirs`, `agent.rollover`, `agent.retain`,
+  `agent.kata.tenantNamespaceOnly` and `exporter.keepState`.
+
+### Fixed
+
+- Agent restarts:
+  - The checkpoint is kept up to date while the agent runs, so a crash or
+    SIGKILL no longer loses the open intervals. It is not deleted before the
+    next run has replaced it.
+  - Paused VMs stay paused across a restart instead of being billed as
+    running.
+  - Usage and snapshots of VMs that stopped while the agent was down are kept.
+  - A restart no longer applies the billing minimum or rounding again.
+- Ledger errors: intervals wait in memory and in the checkpoint and are
+  retried, instead of ending the agent. A torn JSON line no longer swallows
+  the next interval.
+- Kata: pods are metered however late their metadata arrives, and a failed
+  RuntimeClass lookup is retried instead of dropping the pod.
+- Cloud Hypervisor: a VMM that is killed or crashes ends its interval, and
+  dead VMMs are not reopened when the agent starts.
+- Adapters rescan when the kernel drops inotify events.
+- Event socket: limits on line length and connections.
+- Exporter: a slow or idle client no longer blocks scrapes and health checks.
+- `serve` and `fleet pull` notice a SQLite ledger replaced under the same path,
+  and `seq` numbers are not reused after rows are deleted.
+- Metrics no longer hold every sandbox in memory when no billing minimum is
+  set, and large ledgers are read in pages.
+- One malformed ledger or span line no longer stops the rest from being read.
+- Fleet: a corrected clock no longer counts as a second boot, so node hours
+  are not doubled.
+- Chart: the agent can see snapshot files (`agent.snapshotDirs`); before, their
+  size read as 0. Install notes show `https` when TLS is on.
+
+### Changed
+
+- The container image's base images are pinned by digest.
+
 ## [0.1.1] - 2026-12-20
 
 ### Changed

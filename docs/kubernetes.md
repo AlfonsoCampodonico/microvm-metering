@@ -31,6 +31,7 @@ agent only needs to see their cgroups and `/proc` entries. The pod uses:
 | `/run/mvmeter` | event socket, identity sidecars, Cloud Hypervisor event files | `agent.runDir` |
 | `/var/lib/mvmeter` | SQLite ledger (+ `-wal`/`-shm`), shared by both containers | `agent.dataDir` |
 | `/sys/fs/cgroup/kubepods.slice` | Kata pods' cgroups (must exist; `kubepods` on cgroupfs-driver nodes) | `agent.kata.cgroupRoot` |
+| each of `agent.snapshotDirs` (none by default) | snapshot files to measure, read-only | `agent.snapshotDirs` |
 | `/var/run/netns` | taps in per-VM network namespaces (`HostToContainer` propagation) | `agent.mountNetns` |
 
 `hostPID` is on because `cgroup.procs` lists host pids, and tap discovery
@@ -43,8 +44,17 @@ the host and in the container. Cgroup roots are not: an explicit `cgroup` in a
 `notify` message must use the container path (`/host/sys/fs/cgroup/...`) or be
 left out so the agent derives it from the sandbox ID.
 
+If snapshots are written on the node, list their directories, e.g.
+`agent.snapshotDirs: [/srv/snap]`. The agent measures the paths it is told
+about and can only do so if it sees them; without this, node snapshot storage
+is flagged `snapshot_size_unknown` and costs 0.
+
 The ledger lives on the node. Deleting or upgrading the pod keeps it, and a
-restarted agent picks up running VMs as partial starts.
+restarted agent carries on with the VMs that were running, metering the time
+it was down. `agent.rollover` (default `1h`) writes long-lived sandboxes to the
+ledger while they run, and `agent.retain` (default off) deletes old ones; see
+[ledger.md](ledger.md#retention). The exporter keeps its counters in
+`serve.state.json` next to the ledger (`exporter.keepState`).
 
 ## Kata pods
 
@@ -53,7 +63,9 @@ RuntimeClass; see [kata.md](kata.md). The chart then mounts the pod cgroup
 root, automounts the service account token, and creates a ClusterRole and
 binding for `pods` (list, watch) and `runtimeclasses` (get); `rbac.create:
 false` leaves RBAC to you. Class and handler patterns and the identity keys
-are under `agent.kata`.
+are under `agent.kata`. Where namespaces belong to customers, set
+`agent.kata.tenantNamespaceOnly: true`, since pod authors choose their own
+annotations.
 
 ## Prometheus
 
@@ -142,8 +154,9 @@ the ledger and `/metrics` show them, that a pod under a `kata-fake`
 RuntimeClass (handler `runc`, with overhead) is metered by pod UID with its
 tenant annotation and an `overhead` cost while a plain pod is not, that a pause sent with
 `mvmeter-agent notify` over the host event socket splits the interval, and
-that the ledger survives a pod restart. It needs a cgroup v2 host; CI runs it
-in the `kubernetes` workflow, which only runs when started from the Actions tab.
+that the ledger survives a pod restart. It needs a cgroup v2 host. It is not part
+of regular CI: run it by hand, or start the `kubernetes` workflow from the
+Actions tab.
 
 ```bash
 deploy/e2e/kind-e2e.sh          # KEEP=1 leaves the cluster up

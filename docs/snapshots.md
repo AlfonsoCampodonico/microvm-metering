@@ -24,6 +24,10 @@ or as one line on the event socket:
 {"sandbox_id": "vm1", "event": "snapshot", "snapshot_paths": ["/srv/snap/vm1"]}
 ```
 
+The agent must be able to read those paths under the same name. In Kubernetes,
+list their directories in the chart's `agent.snapshotDirs`; otherwise the
+intervals are flagged `snapshot_size_unknown` and not priced for storage.
+
 Paths can be files or directories (a Cloud Hypervisor snapshot is a
 directory). They can also go in the sandbox's identity sidecar as
 `"snapshot_paths": [...]`, which is the easy route for Cloud Hypervisor: its
@@ -33,7 +37,9 @@ sidecar is read on every snapshot.
 The agent counts **bytes allocated on disk** (`st_blocks`), not file size.
 A Firecracker memory file is as large as guest memory but sparse; a diff
 snapshot even more so. Each snapshot of the same sandbox adds its paths, so
-a full snapshot followed by diffs is counted as the sum.
+a full snapshot followed by diffs is counted as the sum. A directory too big to
+measure at once is measured in the background, and the last known size stands
+until then.
 
 ## Object storage (S3)
 
