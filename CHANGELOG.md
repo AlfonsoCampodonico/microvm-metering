@@ -5,7 +5,7 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-22
 
 ### Added
 
@@ -13,8 +13,9 @@ change the ledger format, flags and metric names.
   page for the operator: cost per tenant and session, idle compute, and what a
   pause or snapshot timeout would have saved. `--ui-listen` puts it on an
   address of its own, `--no-ui` turns it off. See docs/ui.md.
-- Chart: `exporter.ui` serves the page on the pod's `127.0.0.1`, for
-  `kubectl port-forward`. Off by default.
+- Chart: `fleet.ui` serves the page for all nodes from the fleet aggregator's
+  database, `exporter.ui` for one node from the agent's pod. Both listen on the
+  pod's `127.0.0.1`, for `kubectl port-forward`, and are off by default.
 
 ### Fixed
 
@@ -165,6 +166,7 @@ RuntimeClass.
   model tokens and ledger health.
 - kind end-to-end script `deploy/e2e/kind-e2e.sh`.
 
+[0.3.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.3.0
 [0.2.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.2.0
 [0.1.1]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.1.1
 [0.1.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.1.0
