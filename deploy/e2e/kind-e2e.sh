@@ -100,7 +100,8 @@ helm upgrade --install "$RELEASE" deploy/helm/mvmeter -n "$NS" --create-namespac
   --set 'agent.runtimes={firecracker,kata}' \
   --set agent.kata.cgroupRoot="$KUBEPODS" \
   --set grafana.dashboard.enabled=true \
-  --set exporter.labels='tenant,sandbox,node,state' \
+  --set exporter.labels='tenant\,sandbox\,node\,state' \
+  --set exporter.ui.enabled=true \
   --wait --timeout 3m
 kubectl -n "$NS" rollout status ds/"$RELEASE" --timeout 2m
 kubectl -n "$NS" get servicemonitor "$RELEASE" >/dev/null
@@ -134,6 +135,14 @@ sleep 1
 on_node sh -c "echo 1 > $ROOT/e2e-2/cgroup.kill"
 wait_for 30 "e2e-2 paused interval" in_ledger '^e2e-2 +paused'
 wait_for 30 "e2e-2 in /metrics" has_metric 'mvmeter_intervals_total\{[^}]*sandbox="e2e-2"[^}]*state="paused"'
+
+log "cost page over kubectl port-forward"
+kubectl -n "$NS" port-forward "pod/$(pod)" 19465:9465 >/dev/null &
+FORWARD=$!
+page_shows_e2e() { curl -fsS "http://127.0.0.1:19465/ui/summary?since=all" | grep -q '"name":"e2e"'; }
+wait_for 15 "the cost page to show tenant e2e" page_shows_e2e
+curl -fsS http://127.0.0.1:19465/ | grep -q '<title>mvmeter</title>' || fail "no cost page at /"
+kill "$FORWARD"
 
 log "Kata pods: a kata-fake pod is metered, a runc pod is not"
 kubectl create namespace e2e-pods --dry-run=client -o yaml | kubectl apply -f -
