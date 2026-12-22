@@ -5,6 +5,13 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
+## [Unreleased]
+
+### Fixed
+
+- Kata: pods are found when kubelet's `cgroupRoot` is set and the systemd
+  driver prefixes their slices (`kubelet-kubepods-...`). They were ignored.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

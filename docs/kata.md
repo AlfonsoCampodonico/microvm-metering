@@ -32,7 +32,14 @@ cgroupfs: /sys/fs/cgroup/kubepods/[<qos>/]pod<uid>
 ```
 
 `--kube-cgroup-root` overrides the root; by default it is whichever of the two
-exists.
+exists. If kubelet's `cgroupRoot` is set, the pods are further down and the
+root has to be given (`agent.kata.cgroupRoot` in the chart). kind, for example,
+sets it to `/kubelet`:
+
+```text
+systemd:  /sys/fs/cgroup/kubelet.slice/kubelet-kubepods.slice
+cgroupfs: /sys/fs/cgroup/kubelet/kubepods
+```
 
 ### Kata configuration
 

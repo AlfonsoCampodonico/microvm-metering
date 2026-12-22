@@ -85,11 +85,16 @@ overhead:
     cpu: 250m
     memory: 64Mi
 YAML
-if on_node test -d /sys/fs/cgroup/kubepods.slice; then
-  KUBEPODS=/sys/fs/cgroup/kubepods.slice
-else
-  KUBEPODS=/sys/fs/cgroup/kubepods
+# kind sets kubelet's cgroupRoot to /kubelet.
+KUBEPODS=
+for dir in kubelet.slice/kubelet-kubepods.slice kubelet/kubepods kubepods.slice kubepods; do
+  if on_node test -d "/sys/fs/cgroup/$dir"; then KUBEPODS=/sys/fs/cgroup/$dir; break; fi
+done
+if [ -z "$KUBEPODS" ]; then
+  on_node find /sys/fs/cgroup -maxdepth 2 -type d
+  fail "no pod cgroup root on the node"
 fi
+echo "pod cgroups: $KUBEPODS"
 
 log "helm install"
 helm lint deploy/helm/mvmeter

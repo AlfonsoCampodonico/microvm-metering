@@ -20,6 +20,9 @@
 //! systemd:  kubepods.slice/[kubepods-<qos>.slice/]kubepods[-<qos>]-pod<uid>.slice
 //! cgroupfs: kubepods/[<qos>/]pod<uid>
 //! ```
+//!
+//! With kubelet's `cgroupRoot` set, e.g. to `/kubelet` as kind does, systemd
+//! slices carry it as a prefix: `kubelet-kubepods-pod<uid>.slice`.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -65,7 +68,7 @@ pub fn detect_cgroup_root() -> Option<PathBuf> {
 pub fn pod_uid(dir_name: &str) -> Option<String> {
     let base = dir_name.strip_suffix(".slice").unwrap_or(dir_name);
     let raw = match base.rfind("-pod") {
-        Some(i) if base.starts_with("kubepods") => &base[i + 4..],
+        Some(i) if base.starts_with("kubepods") || base.contains("-kubepods") => &base[i + 4..],
         _ => base.strip_prefix("pod")?,
     };
     let uid = raw.replace('_', "-");
@@ -78,10 +81,13 @@ pub fn pod_uid(dir_name: &str) -> Option<String> {
 }
 
 fn is_qos_dir(name: &str) -> bool {
-    matches!(
-        name,
-        "burstable" | "besteffort" | "kubepods-burstable.slice" | "kubepods-besteffort.slice"
-    )
+    matches!(name, "burstable" | "besteffort")
+        || ["kubepods-burstable.slice", "kubepods-besteffort.slice"]
+            .iter()
+            .any(|s| {
+                name.strip_suffix(s)
+                    .is_some_and(|p| p.is_empty() || p.ends_with('-'))
+            })
 }
 
 fn child_dirs(dir: &Path) -> io::Result<Vec<String>> {
@@ -671,6 +677,16 @@ mod tests {
             Some(uid)
         );
         assert_eq!(pod_uid(&format!("pod{uid}")).as_deref(), Some(uid));
+        // kubelet's cgroupRoot set to /kubelet, as kind does.
+        for qos in ["", "-burstable", "-besteffort"] {
+            let name = format!("kubelet-kubepods{qos}-pod{us}.slice");
+            assert_eq!(pod_uid(&name).as_deref(), Some(uid), "{name}");
+        }
+        assert!(is_qos_dir("kubepods-burstable.slice"));
+        assert!(is_qos_dir("kubelet-kubepods-besteffort.slice"));
+        assert!(!is_qos_dir("xkubepods-besteffort.slice"));
+        assert!(!is_qos_dir("kubelet-kubepods.slice"));
+        assert_eq!(pod_uid("kubelet-kubepods-burstable.slice"), None);
         assert_eq!(pod_uid("kubepods-burstable.slice"), None);
         assert_eq!(pod_uid("burstable"), None);
         assert_eq!(pod_uid("cri-containerd-abc.scope"), None);
