@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "mvmeter"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "mvmeter-agent"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "mvmeter-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "mvmeter-export"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mvmeter-core",
  "serde",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "mvmeter-fleet"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mvmeter-core",
  "mvmeter-store",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "mvmeter-store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mvmeter-core",
  "rusqlite",

@@ -3,17 +3,17 @@ resolver = "2"
 members = ["crates/mvmeter-core", "crates/mvmeter-agent", "crates/mvmeter-export", "crates/mvmeter-store", "crates/mvmeter-fleet", "crates/mvmeter"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/AlfonsoCampodonico/microvm-metering"
 rust-version = "1.85"
 
 [workspace.dependencies]
-mvmeter-core = { path = "crates/mvmeter-core", version = "0.1.1" }
-mvmeter-export = { path = "crates/mvmeter-export", version = "0.1.1" }
-mvmeter-store = { path = "crates/mvmeter-store", version = "0.1.1" }
-mvmeter-fleet = { path = "crates/mvmeter-fleet", version = "0.1.1" }
+mvmeter-core = { path = "crates/mvmeter-core", version = "0.2.0" }
+mvmeter-export = { path = "crates/mvmeter-export", version = "0.2.0" }
+mvmeter-store = { path = "crates/mvmeter-store", version = "0.2.0" }
+mvmeter-fleet = { path = "crates/mvmeter-fleet", version = "0.2.0" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 inotify = "0.11"
