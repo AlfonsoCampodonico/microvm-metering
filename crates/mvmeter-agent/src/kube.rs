@@ -14,6 +14,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -122,7 +123,9 @@ pub struct Client {
 impl Client {
     pub fn new(cfg: KubeConfig) -> anyhow::Result<Self> {
         use ureq::tls::{parse_pem, PemItem, RootCerts, TlsConfig};
-        let mut tls = TlsConfig::builder();
+        // ureq is built without a crypto provider and panics if it finds none.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = TlsConfig::builder().unversioned_rustls_crypto_provider(provider);
         if let Some(path) = &cfg.ca_file {
             let pem = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             let certs = parse_pem(&pem)

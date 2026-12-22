@@ -563,6 +563,8 @@ dependencies = [
  "libc",
  "mvmeter-core",
  "mvmeter-store",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

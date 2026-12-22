@@ -9,6 +9,10 @@ change the ledger format, flags and metric names.
 
 ### Fixed
 
+- Kata: the agent no longer panics on its first HTTPS request to the Kubernetes
+  API (`No CryptoProvider for Rustls`). With `kata` in `--runtimes` it could not
+  start in a cluster, and took metering of the node's other runtimes with it.
+  All earlier releases are affected.
 - Kata: pods are found when kubelet's `cgroupRoot` is set and the systemd
   driver prefixes their slices (`kubelet-kubepods-...`). They were ignored.
 
