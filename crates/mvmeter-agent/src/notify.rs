@@ -31,14 +31,15 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    sync::{mpsc::Sender, Arc},
     thread,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,16 @@ use crate::{
 };
 
 pub const DEFAULT_SOCKET: &str = "/run/mvmeter/events.sock";
+
+/// How far ahead of the agent's clock an `at_ms` may be; it then counts as
+/// now. More is refused: it would open an interval in the future.
+const MAX_AHEAD_MS: u64 = 5_000;
+
+/// Longest accepted line.
+const MAX_LINE: u64 = 64 << 10;
+
+/// Connections served at once.
+const MAX_CONNECTIONS: usize = 256;
 
 /// One line on the event socket.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +136,17 @@ impl Router {
         if snapshot.paths.iter().any(|p| !p.is_absolute()) {
             return Err("snapshot_paths must be absolute".into());
         }
+        let now = now_ms();
+        let at_ms = match n.at_ms.unwrap_or(now) {
+            // Clocks of different processes agree to about this much.
+            t if t > now + MAX_AHEAD_MS => {
+                return Err(format!(
+                    "at_ms is {} ms in the future; it is Unix epoch milliseconds",
+                    t - now
+                ))
+            }
+            t => t.min(now),
+        };
         let wanted = n.runtime.as_deref().unwrap_or(self.default_runtime);
         let (&runtime, root) = self
             .roots
@@ -136,7 +158,7 @@ impl Router {
                 cgroup_path: n.cgroup.unwrap_or_else(|| root.join(&n.sandbox_id)),
                 sandbox_id: n.sandbox_id,
                 kind,
-                at_ms: n.at_ms.unwrap_or_else(now_ms),
+                at_ms,
                 partial_start: false,
                 missed_start: false,
                 meta: None,
@@ -159,24 +181,45 @@ pub fn serve(path: &Path, router: Router, tx: Sender<Feed>) -> io::Result<thread
     }
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+    let open = Arc::new(());
     Ok(thread::spawn(move || {
         for conn in listener.incoming() {
-            let Ok(conn) = conn else { continue };
-            let router = router.clone();
-            let tx = tx.clone();
-            thread::spawn(move || {
+            let Ok(mut conn) = conn else {
+                // Out of file descriptors, most likely: don't spin.
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            if Arc::strong_count(&open) > MAX_CONNECTIONS {
+                let _ = conn.set_nonblocking(true);
+                let _ = conn.write_all(b"error: too many connections\n");
+                continue;
+            }
+            let (router, tx, slot) = (router.clone(), tx.clone(), open.clone());
+            let spawned = thread::Builder::new().spawn(move || {
+                let _slot = slot;
                 if let Err(e) = handle(conn, &router, &tx) {
                     eprintln!("mvmeter-agent: event socket: {e}");
                 }
             });
+            if let Err(e) = spawned {
+                eprintln!("mvmeter-agent: event socket: {e}");
+            }
         }
     }))
 }
 
 fn handle(conn: UnixStream, router: &Router, tx: &Sender<Feed>) -> io::Result<()> {
     let mut out = conn.try_clone()?;
-    for line in BufReader::new(conn).lines() {
-        let line = line?;
+    let mut lines = BufReader::new(conn);
+    loop {
+        let mut line = String::new();
+        if (&mut lines).take(MAX_LINE).read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line.len() as u64 >= MAX_LINE && !line.ends_with('\n') {
+            writeln!(out, "error: line over {MAX_LINE} bytes")?;
+            return Ok(());
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -191,7 +234,6 @@ fn handle(conn: UnixStream, router: &Router, tx: &Sender<Feed>) -> io::Result<()
         };
         writeln!(out, "{reply}")?;
     }
-    Ok(())
 }
 
 /// Send one notification and wait for the agent's answer.
@@ -275,6 +317,33 @@ mod tests {
         assert!(router()
             .route(r#"{"sandbox_id":"a","event":"snapshot","snapshot_paths":["rel"]}"#)
             .is_err());
+    }
+
+    #[test]
+    fn timestamps_far_in_the_future_are_refused() {
+        let at = |t: u64| {
+            router().route(&format!(
+                r#"{{"sandbox_id":"a","event":"pause","at_ms":{t}}}"#
+            ))
+        };
+        let now = now_ms();
+        assert!(at(now + 60_000).unwrap_err().contains("future"));
+        // Seconds ahead count as now; microseconds are a unit mix-up.
+        assert!(at(now + 2_000).unwrap().1.at_ms < now + 1_000);
+        assert!(at(now * 1000).is_err());
+    }
+
+    #[test]
+    fn long_lines_are_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("events.sock");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        serve(&sock, router(), tx).unwrap();
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.write_all(&vec![b'x'; MAX_LINE as usize]).unwrap();
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("error: line over"), "{reply}");
     }
 
     #[test]

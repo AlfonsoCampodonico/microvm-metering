@@ -1,6 +1,7 @@
 //! `mvmeter fleet`: the aggregator, and the node API it pulls from.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -17,7 +18,7 @@ use mvmeter_fleet::{
     wire::{self, IntervalsPage, NodeInfo},
     FleetStore, Source,
 };
-use mvmeter_store::SqliteLedger;
+use mvmeter_store::LedgerFile;
 
 use crate::http::{self, PushOptions, Reply};
 
@@ -25,7 +26,7 @@ use crate::http::{self, PushOptions, Reply};
 
 /// `/v1/node` and `/v1/intervals` for `mvmeter serve`.
 pub struct NodeApi {
-    ledger: SqliteLedger,
+    ledger: RefCell<LedgerFile>,
     node: String,
     instance_id: Option<String>,
 }
@@ -33,8 +34,9 @@ pub struct NodeApi {
 impl NodeApi {
     pub fn open(ledger: &Path, node: String, instance_id: Option<String>) -> anyhow::Result<Self> {
         Ok(NodeApi {
-            ledger: SqliteLedger::open_existing(ledger)
-                .with_context(|| format!("opening ledger {}", ledger.display()))?,
+            ledger: LedgerFile::open(ledger)
+                .with_context(|| format!("opening ledger {}", ledger.display()))?
+                .into(),
             node,
             instance_id: instance_id.or_else(detect_instance_id),
         })
@@ -50,14 +52,16 @@ impl NodeApi {
 
     fn node_info(&self) -> anyhow::Result<NodeInfo> {
         let h = host::read(Path::new("/")).context("reading host capacity")?;
+        let mut file = self.ledger.borrow_mut();
+        file.refresh().context("reopening the ledger")?;
         Ok(NodeInfo {
             node: self.node.clone(),
-            ledger_id: self.ledger.ledger_id()?,
+            ledger_id: file.ledger_id().to_string(),
             vcpus: h.vcpus,
             mem_bytes: h.mem_bytes,
             boot_ms: h.boot_ms,
             instance_id: self.instance_id.clone(),
-            max_seq: self.ledger.read_page(i64::MAX, 1)?.max,
+            max_seq: file.ledger().max_seq()?,
         })
     }
 
@@ -71,10 +75,12 @@ impl NodeApi {
         let limit = num("limit")?.map_or(wire::DEFAULT_PAGE, |l| {
             l.clamp(1, wire::MAX_PAGE as i64) as u32
         });
-        let p = self.ledger.read_page(after, limit)?;
+        let mut file = self.ledger.borrow_mut();
+        file.refresh().context("reopening the ledger")?;
+        let p = file.ledger().read_page(after, limit)?;
         Ok(IntervalsPage {
             node: self.node.clone(),
-            ledger_id: self.ledger.ledger_id()?,
+            ledger_id: file.ledger_id().to_string(),
             next: p.next,
             max: p.max,
             intervals: p.intervals,
@@ -679,7 +685,7 @@ mod tests {
         use mvmeter_core::{Identity, Resources, SandboxState, UsageInterval};
         let dir = tempfile::tempdir().unwrap();
         let node_db = dir.path().join("node.db");
-        let mut ledger = SqliteLedger::open(&node_db).unwrap();
+        let mut ledger = mvmeter_store::SqliteLedger::open(&node_db).unwrap();
         for n in 0..5u64 {
             ledger
                 .append(&UsageInterval {
@@ -693,6 +699,7 @@ mod tests {
                     identity: Identity::default(),
                     resources: Resources::default(),
                     flags: vec![],
+                    run_start_ms: None,
                 })
                 .unwrap();
         }

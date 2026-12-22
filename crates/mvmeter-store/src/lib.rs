@@ -16,13 +16,13 @@
 mod jsonl;
 mod sqlite;
 
-use std::{fmt, io, path::Path};
+use std::{collections::HashMap, fmt, io, path::Path};
 
 pub use jsonl::{parse_jsonl, JsonlTail};
 pub use rusqlite;
-pub use sqlite::{insert as insert_interval, Page, SqliteLedger};
+pub use sqlite::{insert as insert_interval, LedgerFile, Page, SqliteLedger};
 
-use mvmeter_core::UsageInterval;
+use mvmeter_core::{FirstRun, UsageInterval};
 
 /// Ledger file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,52 +107,105 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Read every interval that ended at or after `cutoff_ms` (0 for all).
 pub fn read(path: &Path, cutoff_ms: u64) -> Result<Vec<UsageInterval>> {
+    Ok(read_priced(path, cutoff_ms)?.0)
+}
+
+/// What [`read_priced`] returns: the intervals, and each of their
+/// sandboxes' first stretch.
+pub type WithFirstRuns = (Vec<UsageInterval>, HashMap<String, FirstRun>);
+
+/// Like [`read`], plus each sandbox's first stretch in the whole ledger, so
+/// `PriceModel::price_with` prices a window the way it prices everything.
+pub fn read_priced(path: &Path, cutoff_ms: u64) -> Result<WithFirstRuns> {
     match Format::detect(path) {
-        Format::Sqlite => SqliteLedger::open_existing(path)?.read(cutoff_ms),
+        Format::Sqlite => {
+            let db = SqliteLedger::open_existing(path)?;
+            let intervals = db.read(cutoff_ms)?;
+            if cutoff_ms == 0 {
+                let first = FirstRun::index(&intervals);
+                return Ok((intervals, first));
+            }
+            let mut first = HashMap::new();
+            for i in &intervals {
+                if !first.contains_key(&i.sandbox_id) {
+                    if let Some(f) = db.first_run(&i.sandbox_id)? {
+                        first.insert(i.sandbox_id.clone(), f);
+                    }
+                }
+            }
+            Ok((intervals, first))
+        }
         Format::Jsonl => {
-            let all = if path.as_os_str() == "-" {
+            let (mut all, _) = if path.as_os_str() == "-" {
                 parse_jsonl(io::stdin().lock())?
             } else {
                 parse_jsonl(io::BufReader::new(std::fs::File::open(path)?))?
             };
-            Ok(all.into_iter().filter(|i| i.end_ms >= cutoff_ms).collect())
+            let first = FirstRun::index(&all);
+            all.retain(|i| i.end_ms >= cutoff_ms);
+            Ok((all, first))
         }
     }
 }
 
-/// Reads a ledger incrementally: each [`Follower::poll`] returns only the
-/// intervals written since the previous call (the first call returns all).
+/// Rows a [`Follower`] returns per poll of a SQLite ledger.
+const FOLLOW_PAGE: u32 = 5_000;
+
+/// Reads a ledger incrementally: [`Follower::poll`] returns the intervals
+/// written since the previous call, a bounded batch at a time.
 pub enum Follower {
     Jsonl(JsonlTail),
-    Sqlite { ledger: SqliteLedger, after: i64 },
+    Sqlite { file: LedgerFile, after: i64 },
 }
 
 impl Follower {
     pub fn open(path: &Path) -> Result<Self> {
         Ok(match Format::detect(path) {
             Format::Sqlite => Follower::Sqlite {
-                ledger: SqliteLedger::open_existing(path)?,
+                file: LedgerFile::open(path)?,
                 after: 0,
             },
             Format::Jsonl => Follower::Jsonl(JsonlTail::new(path)),
         })
     }
 
-    /// New intervals since the last poll. `Ok(None)` means the ledger was
+    /// Where the follower is in a SQLite ledger: its ID and the last `seq`
+    /// read. `None` for JSON lines.
+    pub fn position(&self) -> Option<(&str, i64)> {
+        match self {
+            Follower::Jsonl(_) => None,
+            Follower::Sqlite { file, after } => Some((file.ledger_id(), *after)),
+        }
+    }
+
+    /// Continue from a saved [`Follower::position`]. False (and no change)
+    /// if it belongs to another ledger.
+    pub fn resume(&mut self, ledger_id: &str, seq: i64) -> Result<bool> {
+        let Follower::Sqlite { file, after } = self else {
+            return Ok(false);
+        };
+        if file.ledger_id() != ledger_id || file.ledger().max_seq()? < seq {
+            return Ok(false);
+        }
+        *after = seq;
+        Ok(true)
+    }
+
+    /// The next intervals. Call again until it returns an empty batch, which
+    /// means everything has been read. `Ok(None)` means the ledger was
     /// replaced or truncated: start over from an empty aggregate, then poll
     /// again to read it from the top.
     pub fn poll(&mut self) -> Result<Option<Vec<UsageInterval>>> {
         match self {
             Follower::Jsonl(t) => t.poll(),
-            Follower::Sqlite { ledger, after } => {
-                let (rows, last) = ledger.read_after(*after)?;
-                if last < *after {
-                    // Rows only ever get added; a lower max means a new file.
+            Follower::Sqlite { file, after } => {
+                if file.refresh()? || file.ledger().max_seq()? < *after {
                     *after = 0;
                     return Ok(None);
                 }
-                *after = last;
-                Ok(Some(rows))
+                let page = file.ledger().read_page(*after, FOLLOW_PAGE)?;
+                *after = page.next;
+                Ok(Some(page.intervals))
             }
         }
     }

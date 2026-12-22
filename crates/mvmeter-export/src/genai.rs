@@ -232,7 +232,7 @@ pub fn join_identity(usage: &mut [TokenUsage], sessions: &SessionIndex) {
 }
 
 /// Session id to the tenant and task its sandboxes carry (first seen wins).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SessionIndex(HashMap<String, (Option<String>, Option<String>)>);
 
 impl SessionIndex {
@@ -311,19 +311,36 @@ impl Follower {
 
     /// Read what was appended since the last poll and return the model calls
     /// that are now ready. A missing file counts as empty. A file that
-    /// shrank or was replaced is read again from the top.
-    pub fn poll(&mut self, now: Instant) -> io::Result<Vec<TokenUsage>> {
+    /// shrank or was replaced is read again from the top. A line that is not
+    /// valid trace JSON, or a file that can't be read, is reported and
+    /// skipped; the rest still counts.
+    pub fn poll(&mut self, now: Instant) -> Vec<TokenUsage> {
         let mut new = vec![];
         for f in &mut self.files {
-            let text = f.read_new()?;
-            new.extend(parse(&text).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {e}", f.path.display()),
-                )
-            })?);
+            let path = f.path.clone();
+            let mut bad = 0;
+            let r = f.read_new(|line| {
+                let spans = std::str::from_utf8(line)
+                    .map_err(|e| e.to_string())
+                    .and_then(parse);
+                match spans {
+                    Ok(s) => new.extend(s),
+                    Err(e) => {
+                        bad += 1;
+                        if bad == 1 {
+                            eprintln!("mvmeter: {}: skipping a line: {e}", path.display());
+                        }
+                    }
+                }
+            });
+            if bad > 1 {
+                eprintln!("mvmeter: {}: skipped {bad} bad lines", path.display());
+            }
+            if let Err(e) = r {
+                eprintln!("mvmeter: reading {}: {e}", path.display());
+            }
         }
-        Ok(self.push(new, now))
+        self.push(new, now)
     }
 
     /// Add parsed spans and return the model calls that are now ready.
@@ -379,10 +396,10 @@ impl Follower {
 }
 
 impl FileTail {
-    fn read_new(&mut self) -> io::Result<String> {
+    fn read_new(&mut self, mut line: impl FnMut(&[u8])) -> io::Result<()> {
         let mut f = match File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         let meta = f.metadata()?;
@@ -396,11 +413,11 @@ impl FileTail {
         f.read_to_end(&mut buf)?;
         // Only whole lines: the writer may be mid-line.
         let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
-            return Ok(String::new());
+            return Ok(());
         };
-        buf.truncate(end + 1);
-        self.offset += buf.len() as u64;
-        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        self.offset += end as u64 + 1;
+        buf[..end].split(|b| *b == b'\n').for_each(&mut line);
+        Ok(())
     }
 }
 
@@ -667,16 +684,23 @@ mod tests {
             Duration::from_secs(60),
         );
         let t0 = Instant::now();
-        assert!(f.poll(t0).unwrap().is_empty()); // missing file
+        assert!(f.poll(t0).is_empty()); // missing file
         let line = doc(vec![], vec![call("c1", "", 1, 1)]);
         let mut w = std::fs::File::create(&path).unwrap();
         // Half a line is left for the next poll.
         let (a, b) = line.split_at(20);
         w.write_all(a.as_bytes()).unwrap();
-        assert!(f.poll(t0).unwrap().is_empty());
+        assert!(f.poll(t0).is_empty());
         writeln!(w, "{b}").unwrap();
-        assert_eq!(f.poll(t0).unwrap().len(), 1);
-        assert!(f.poll(t0).unwrap().is_empty());
+        assert_eq!(f.poll(t0).len(), 1);
+        assert!(f.poll(t0).is_empty());
+
+        // One bad line costs only itself.
+        let next = doc(vec![], vec![call("c2", "", 1, 1)]);
+        w.write_all(format!("{{oops\n\u{fffd}\n{next}\n").as_bytes())
+            .unwrap();
+        w.flush().unwrap();
+        assert_eq!(f.poll(t0).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

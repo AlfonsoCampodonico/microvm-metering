@@ -243,3 +243,14 @@ fn client_lists_then_watches_this_nodes_pods() {
     assert_eq!(client.handler_of("secure"), None);
     assert_eq!(client.handler_of("secure"), None);
 }
+
+#[test]
+fn runtime_class_lookups_survive_a_failing_api_server() {
+    let ok = r#"{"handler":"kata-fc"}"#.to_string();
+    let (url, reqs) = fake_api(vec![(503, "{}".into()), (200, ok)]);
+    let client = Client::new(KubeConfig::url(&url)).unwrap();
+    assert_eq!(client.handler_of("secure").as_deref(), Some("kata-fc"));
+    assert_eq!(reqs.iter().count(), 2);
+    // Kept, without asking again (the server is gone).
+    assert_eq!(client.handler_of("secure").as_deref(), Some("kata-fc"));
+}

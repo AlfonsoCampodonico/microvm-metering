@@ -165,6 +165,9 @@ pub struct PodPolicy {
     pub copy_keys: Vec<String>,
     /// Use the namespace as the tenant when no tenant key is set.
     pub tenant_from_namespace: bool,
+    /// The tenant is always the namespace: annotations and labels, which
+    /// whoever creates the pod can set, don't count.
+    pub tenant_namespace_only: bool,
 }
 
 impl Default for PodPolicy {
@@ -177,6 +180,7 @@ impl Default for PodPolicy {
             task_keys: vec!["mvmeter.io/task".into()],
             copy_keys: vec![],
             tenant_from_namespace: false,
+            tenant_namespace_only: false,
         }
     }
 }
@@ -236,9 +240,13 @@ impl PodPolicy {
         if let Some(c) = &pod.spec.runtime_class_name {
             labels.insert(LABEL_RUNTIME_CLASS.into(), c.clone());
         }
-        let tenant = self.lookup(pod, &self.tenant_keys).or_else(|| {
-            (self.tenant_from_namespace && !m.namespace.is_empty()).then(|| m.namespace.clone())
-        });
+        let namespace = || (!m.namespace.is_empty()).then(|| m.namespace.clone());
+        let tenant = if self.tenant_namespace_only {
+            namespace()
+        } else {
+            self.lookup(pod, &self.tenant_keys)
+                .or_else(|| self.tenant_from_namespace.then(namespace).flatten())
+        };
         Identity {
             tenant,
             session: self.lookup(pod, &self.session_keys),
@@ -431,6 +439,16 @@ mod tests {
             Some("team-a"),
             "falls back to the namespace"
         );
+    }
+
+    #[test]
+    fn a_pod_cannot_name_its_tenant_when_only_the_namespace_counts() {
+        let policy = PodPolicy {
+            tenant_namespace_only: true,
+            ..Default::default()
+        };
+        let id = policy.identity(&pod(KATA_POD));
+        assert_eq!(id.tenant.as_deref(), Some("team-a"));
     }
 
     #[test]

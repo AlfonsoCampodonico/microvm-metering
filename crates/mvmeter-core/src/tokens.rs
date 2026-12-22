@@ -61,6 +61,7 @@ impl TokenUsage {
 
 /// Prices for one model (or a family of models), per million tokens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenPrice {
     /// Model name. A trailing `*` matches any suffix; `*` alone matches
     /// every model.

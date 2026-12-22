@@ -97,7 +97,7 @@ fn cgroup_removed_while_running_still_closes_interval() {
     let stop = watcher.next_event().unwrap().unwrap();
     assert_eq!(stop.kind, LifecycleKind::Stop);
     let interval = collector.handle(&stop).unwrap();
-    assert_eq!(interval.flags, vec!["stats_lost".to_string()]);
+    assert_eq!(interval.flags, ["alloc_unknown", "stats_lost"]);
 }
 
 #[test]
@@ -173,4 +173,34 @@ fn cgroup_freeze_is_reported_as_pause_and_resume() {
 
     set(&vm, 0, 0);
     assert_eq!(next().kind, LifecycleKind::Stop);
+}
+
+#[test]
+fn rescan_finds_what_a_full_queue_dropped() {
+    let root = tempfile::tempdir().unwrap();
+    for id in ["stays", "stops", "goes"] {
+        fs::create_dir(root.path().join(id)).unwrap();
+        write_cgroup(&root.path().join(id), true, 0);
+    }
+    let mut w = CgroupWatcher::new(root.path()).unwrap();
+    for _ in 0..3 {
+        w.next_event().unwrap();
+    }
+    write_cgroup(&root.path().join("stops"), false, 10);
+    fs::remove_dir_all(root.path().join("goes")).unwrap();
+    fs::create_dir(root.path().join("new")).unwrap();
+    write_cgroup(&root.path().join("new"), true, 10);
+    w.rescan().unwrap();
+    let got: Vec<_> = (0..3)
+        .map(|_| w.next_event().unwrap().unwrap())
+        .map(|e| (e.sandbox_id, e.kind, e.partial_start))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("goes".into(), LifecycleKind::Stop, false),
+            ("stops".into(), LifecycleKind::Stop, false),
+            ("new".to_string(), LifecycleKind::Start, true),
+        ]
+    );
 }

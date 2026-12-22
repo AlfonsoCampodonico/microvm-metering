@@ -3,7 +3,10 @@ use std::{
     str::FromStr,
 };
 
-use mvmeter_core::{CostRecord, PriceModel, SandboxState, TokenCost, TokenUsage, UsageInterval};
+use mvmeter_core::{
+    CostRecord, FirstRun, PriceModel, SandboxState, TokenCost, TokenUsage, UsageInterval,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::genai::SessionIndex;
 
@@ -114,7 +117,7 @@ fn state_name(s: SandboxState) -> &'static str {
 }
 
 /// Totals for one label set.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub intervals: u64,
     pub wall_secs: f64,
@@ -163,6 +166,19 @@ impl Point {
         self.cost_overhead += sign * c.overhead;
         self.cost_snapshot += sign * c.snapshot;
         self.cost_idle_compute += sign * c.idle_compute;
+    }
+}
+
+impl Point {
+    /// Add `sign` times the cost counters of `p`.
+    fn add_costs_of(&mut self, p: &Point, sign: f64) {
+        self.cost_compute += sign * p.cost_compute;
+        self.cost_memory += sign * p.cost_memory;
+        self.cost_storage += sign * p.cost_storage;
+        self.cost_egress += sign * p.cost_egress;
+        self.cost_overhead += sign * p.cost_overhead;
+        self.cost_snapshot += sign * p.cost_snapshot;
+        self.cost_idle_compute += sign * p.cost_idle_compute;
     }
 }
 
@@ -253,22 +269,37 @@ pub fn aggregate(
 /// Matches [`aggregate`] over [`PriceModel::price_all`] for the same
 /// intervals in any order, including `minimum_secs`: when an interval turns
 /// out to start before the one that got its sandbox's minimum, the minimum
-/// moves to it. Memory is one small entry per sandbox seen plus one
-/// [`Point`] per label set.
+/// moves to it. Memory is one [`Point`] per label set, plus one small entry
+/// per sandbox seen if the model has a `minimum_secs`.
 pub struct Accumulator<'a> {
     model: &'a PriceModel,
     dims: Vec<Dimension>,
     snap: Snapshot,
-    first: HashMap<String, FirstInterval>,
-    sessions: SessionIndex,
+    first: HashMap<String, First>,
+    /// `None` when no model calls will be added.
+    sessions: Option<SessionIndex>,
 }
 
-/// The interval carrying a sandbox's `minimum_secs` surcharge.
-struct FirstInterval {
-    start_ms: u64,
-    key: Vec<String>,
-    /// price(first = true) minus price(first = false).
-    surcharge: CostRecord,
+/// A sandbox's first stretch and what `minimum_secs` changed about its
+/// price, so it can be taken back if an earlier stretch turns up.
+#[derive(Serialize, Deserialize)]
+struct First {
+    run: FirstRun,
+    /// Per label set: price(first = true) minus price(first = false), as
+    /// the cost fields of a [`Point`].
+    surcharge: Vec<(Vec<String>, Point)>,
+}
+
+/// The ledger side of an [`Accumulator`], to continue from after a restart.
+/// Model token totals are not part of it: they come from span files, which
+/// are read again.
+#[derive(Serialize, Deserialize)]
+pub struct Saved {
+    points: Vec<(Vec<String>, Point)>,
+    first_start_ms: u64,
+    last_end_ms: u64,
+    first: HashMap<String, First>,
+    sessions: Option<SessionIndex>,
 }
 
 impl<'a> Accumulator<'a> {
@@ -278,10 +309,17 @@ impl<'a> Accumulator<'a> {
             dims: dims.to_vec(),
             snap: Snapshot::default(),
             first: HashMap::new(),
-            sessions: SessionIndex::default(),
+            sessions: Some(SessionIndex::default()),
         };
         a.reset();
         a
+    }
+
+    /// Don't remember which tenant and task each session belongs to. Saves
+    /// memory when [`Accumulator::add_tokens`] is never called.
+    pub fn without_tokens(mut self) -> Self {
+        self.sessions = None;
+        self
     }
 
     /// Forget the ledger's intervals (the ledger was replaced). Token
@@ -300,13 +338,18 @@ impl<'a> Accumulator<'a> {
     /// them from the intervals seen so far for its session.
     pub fn add_tokens(&mut self, usage: &[TokenUsage]) {
         let mut usage = usage.to_vec();
-        crate::genai::join_identity(&mut usage, &self.sessions);
+        crate::genai::join_identity(
+            &mut usage,
+            self.sessions.as_ref().unwrap_or(&Default::default()),
+        );
         let costs: Vec<TokenCost> = usage.iter().map(|u| self.model.price_tokens(u)).collect();
         self.snap.add_tokens(&usage, &costs, &self.dims);
     }
 
     pub fn add(&mut self, intervals: &[UsageInterval]) {
-        self.sessions.add(intervals);
+        if let Some(s) = &mut self.sessions {
+            s.add(intervals);
+        }
         for i in intervals {
             self.add_one(i);
         }
@@ -330,38 +373,71 @@ impl<'a> Accumulator<'a> {
         let base = self.model.price(i, false);
         s.points.entry(key.clone()).or_default().add(i, &base);
 
-        let earlier = self
-            .first
-            .get(&i.sandbox_id)
-            .is_none_or(|f| i.start_ms < f.start_ms);
-        if !earlier {
+        if self.model.billing.minimum_secs == 0 {
             return;
         }
-        let mut surcharge = self.model.price(i, true);
-        surcharge.compute -= base.compute;
-        surcharge.memory -= base.memory;
-        surcharge.storage -= base.storage;
-        surcharge.egress -= base.egress;
-        surcharge.overhead -= base.overhead;
-        surcharge.snapshot -= base.snapshot;
-        surcharge.idle_compute -= base.idle_compute;
-        if let Some(old) = self.first.get(&i.sandbox_id) {
-            if let Some(p) = s.points.get_mut(&old.key) {
-                p.add_cost(&old.surcharge, -1.0);
+        let f = self
+            .first
+            .entry(i.sandbox_id.clone())
+            .or_insert_with(|| First {
+                run: FirstRun::new(i),
+                surcharge: vec![],
+            });
+        if f.run.starts_after(i) {
+            for (key, p) in f.surcharge.drain(..) {
+                s.points.entry(key).or_default().add_costs_of(&p, -1.0);
             }
+            f.run = FirstRun::new(i);
+        } else if f.run.covers(i) {
+            f.run.extend(i);
+        } else {
+            return;
+        }
+        let mut surcharge = Point::default();
+        surcharge.add_cost(&self.model.price(i, true), 1.0);
+        surcharge.add_cost(&base, -1.0);
+        if surcharge == Point::default() {
+            return;
         }
         s.points
             .entry(key.clone())
             .or_default()
-            .add_cost(&surcharge, 1.0);
-        self.first.insert(
-            i.sandbox_id.clone(),
-            FirstInterval {
-                start_ms: i.start_ms,
-                key,
-                surcharge,
-            },
-        );
+            .add_costs_of(&surcharge, 1.0);
+        match f.surcharge.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, p)) => p.add_costs_of(&surcharge, 1.0),
+            None => f.surcharge.push((key, surcharge)),
+        }
+    }
+
+    /// The state to hand to [`Accumulator::restore`] later, as JSON.
+    pub fn save(&self) -> serde_json::Result<serde_json::Value> {
+        #[derive(Serialize)]
+        struct Ref<'a> {
+            points: Vec<(&'a Vec<String>, &'a Point)>,
+            first_start_ms: u64,
+            last_end_ms: u64,
+            first: &'a HashMap<String, First>,
+            sessions: &'a Option<SessionIndex>,
+        }
+        serde_json::to_value(Ref {
+            points: self.snap.points.iter().collect(),
+            first_start_ms: self.snap.first_start_ms,
+            last_end_ms: self.snap.last_end_ms,
+            first: &self.first,
+            sessions: &self.sessions,
+        })
+    }
+
+    /// Replace the ledger totals with saved ones. They must come from the
+    /// same price model and dimensions.
+    pub fn restore(&mut self, s: Saved) {
+        self.snap.points = s.points.into_iter().collect();
+        self.snap.first_start_ms = s.first_start_ms;
+        self.snap.last_end_ms = s.last_end_ms;
+        self.first = s.first;
+        if self.sessions.is_some() {
+            self.sessions = Some(s.sessions.unwrap_or_default());
+        }
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -395,6 +471,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             flags: vec![],
+            run_start_ms: None,
         };
         let is = vec![
             mk("a", Some("acme"), SandboxState::Running, 1_000, 11_000),
@@ -492,6 +569,55 @@ pub(crate) mod tests {
         assert!(paused.cost_compute.abs() < 1e-9);
         let running = &got.points[&vec!["acme".to_string(), "running".to_string()]];
         assert!((running.cost_compute - 120.0).abs() < 1e-9, "{running:?}");
+    }
+
+    #[test]
+    fn accumulator_prices_split_runs_and_resumes_from_saved_state() {
+        let (is, _) = sample();
+        let mut model = PriceModel::default();
+        model.billing.minimum_secs = 60;
+        model.billing.granularity_secs = 7;
+        let mut parts = vec![];
+        let part = |n: u64, from: u64, to: u64| {
+            let mut i = is[0].clone();
+            i.interval_id = format!("p{n}");
+            i.start_ms = from;
+            i.end_ms = to;
+            i.run_start_ms = (n > 0).then_some(1_000);
+            // The tenant became known halfway.
+            i.identity.tenant = (n > 1).then(|| "acme".to_string());
+            i
+        };
+        for (n, (from, to)) in [(1_000, 11_000), (11_000, 45_000), (45_000, 99_000)]
+            .into_iter()
+            .enumerate()
+        {
+            parts.push(part(n as u64, from, to));
+        }
+        let mut before = is[1].clone();
+        (before.start_ms, before.end_ms) = (500, 900);
+        parts.push(before);
+        let dims = [Dimension::Tenant, Dimension::State];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2]] {
+            let is: Vec<_> = order.iter().map(|n| parts[*n].clone()).collect();
+            let want = aggregate(&is, &model.price_all(&is), &dims, &model.currency);
+            let mut acc = Accumulator::new(&model, &dims);
+            for i in &is {
+                acc.add(std::slice::from_ref(i));
+                // Restart after every interval.
+                let saved = serde_json::to_string(&acc.save().unwrap()).unwrap();
+                acc = Accumulator::new(&model, &dims);
+                acc.restore(serde_json::from_str(&saved).unwrap());
+            }
+            for (k, w) in &want.points {
+                let g = &acc.snapshot().points[k];
+                assert!(
+                    (g.cost_compute - w.cost_compute).abs() < 1e-9
+                        && (g.cost_memory - w.cost_memory).abs() < 1e-9,
+                    "{order:?} {k:?}: {g:?} vs {w:?}"
+                );
+            }
+        }
     }
 
     #[test]

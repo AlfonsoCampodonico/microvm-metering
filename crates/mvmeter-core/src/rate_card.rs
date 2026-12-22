@@ -5,6 +5,7 @@ const SECS_PER_MONTH: f64 = 30.0 * 86_400.0;
 
 /// Unit prices for one node type. Static file or cloud pricing API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RateCard {
     pub node_type: String,
     pub vcpu_second: f64,
@@ -23,6 +24,23 @@ pub struct RateCard {
 }
 
 impl RateCard {
+    /// Prices that cannot be right; empty means valid.
+    pub fn validate(&self) -> Vec<String> {
+        [
+            ("vcpu_second", Some(self.vcpu_second)),
+            ("gib_second", Some(self.gib_second)),
+            ("gb_month_stored", Some(self.gb_month_stored)),
+            ("gb_egress", Some(self.gb_egress)),
+            ("snapshot_gb_month", self.snapshot_gb_month),
+            ("object_gb_month", self.object_gb_month),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .filter(|(_, v)| !v.is_finite() || *v < 0.0)
+        .map(|(k, v)| format!("rate card {:?} has invalid {k} {v}", self.node_type))
+        .collect()
+    }
+
     /// Compute cost of holding `vcpu` vCPUs for `secs` seconds.
     pub fn cpu_cost(&self, vcpu: u32, secs: f64) -> f64 {
         vcpu as f64 * secs * self.vcpu_second

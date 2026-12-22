@@ -1,6 +1,6 @@
 //! Per-host collector.
 //!
-//! The agent never polls. A [`RuntimeAdapter`] reports lifecycle events; the
+//! Lifecycle times are never polled. A [`RuntimeAdapter`] reports lifecycle events; the
 //! [`Collector`] closes the open interval for that sandbox with a cgroup v2
 //! read (`cpu.stat`, `memory.peak`, `memory.swap.peak`, `memory.events`,
 //! `io.stat`) plus the counters of the VM's tap devices, and opens the next

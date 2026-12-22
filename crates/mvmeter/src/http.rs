@@ -3,10 +3,13 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context};
@@ -27,8 +30,7 @@ impl Reply {
 }
 
 /// Serve `GET /metrics` on `listen` forever, calling `render` per scrape.
-/// With `tls`, every connection is HTTPS. Requests are handled one at a
-/// time, which is plenty for a scraper.
+/// With `tls`, every connection is HTTPS.
 #[cfg(test)]
 pub fn serve(
     listen: &str,
@@ -45,53 +47,170 @@ pub fn serve(
     })
 }
 
+/// Connections handled at once; more are closed right away.
+const MAX_CONNECTIONS: usize = 64;
+/// A client must finish the TLS handshake and its request within this.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// And must have read the whole response within this.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
+/// Request line plus headers.
+const MAX_REQUEST: u64 = 16 << 10;
+
+/// `None` is a 404.
+type Answer = Option<anyhow::Result<Reply>>;
+
+/// A parsed request on its way to the thread that owns the routes.
+struct Job {
+    path: String,
+    query: String,
+    answer: mpsc::Sender<Answer>,
+}
+
 /// Serve GET requests on `listen` forever. `route` gets the path and the
 /// raw query string and returns `None` for a 404. `/healthz` is built in.
+///
+/// `route` runs on the calling thread, one request at a time. Connections
+/// are read and written on threads of their own, so a slow client holds up
+/// nobody else, and `/healthz` answers while a scrape is being rendered.
 pub fn serve_routes(
     listen: &str,
     mut tls: Option<crate::tls::Reloader>,
-    route: impl Fn(&str, &str) -> Option<anyhow::Result<Reply>>,
+    route: impl Fn(&str, &str) -> Answer,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("binding {listen}"))?;
     let scheme = if tls.is_some() { "https" } else { "http" };
     eprintln!("mvmeter: serving on {scheme}://{listen}");
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-        let result = match tls.as_mut() {
-            None => handle(stream, &route),
-            Some(r) => match rustls::ServerConnection::new(r.config()) {
-                Ok(conn) => handle(rustls::StreamOwned::new(conn, stream), &route),
-                Err(e) => Err(e.into()),
-            },
-        };
-        if let Err(e) = result {
-            // Handshake failures, scanners, timeouts: log and move on.
-            eprintln!("mvmeter: connection error: {e:#}");
+    let (jobs, inbox) = mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        let open = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                // Out of file descriptors, most likely: don't spin.
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                continue;
+            }
+            let config = tls.as_mut().map(|r| r.config());
+            let jobs = jobs.clone();
+            let slot = Slot::take(&open);
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let _slot = slot;
+                let stream = Timed::new(stream);
+                let result = match config {
+                    None => handle(stream, &jobs),
+                    Some(c) => rustls::ServerConnection::new(c)
+                        .map_err(Into::into)
+                        .and_then(|conn| handle(rustls::StreamOwned::new(conn, stream), &jobs)),
+                };
+                if let Err(e) = result {
+                    // Handshake failures, scanners, timeouts: log and move on.
+                    eprintln!("mvmeter: connection error: {e:#}");
+                }
+            });
+            if let Err(e) = spawned {
+                eprintln!("mvmeter: connection dropped: {e}");
+            }
         }
+    });
+    for job in inbox {
+        // The client may be gone by now.
+        let _ = job.answer.send(route(&job.path, &job.query));
     }
     Ok(())
 }
 
-fn handle<S: Read + Write>(
-    mut stream: S,
-    route: &impl Fn(&str, &str) -> Option<anyhow::Result<Reply>>,
-) -> anyhow::Result<()> {
-    let target = read_request_target(&mut stream)?;
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let (status, ctype, body) = match (path, route(path, query)) {
-        ("/healthz", _) => ("200 OK", "text/plain", "ok\n".into()),
-        (_, Some(Ok(r))) => ("200 OK", r.content_type, r.body),
-        (_, Some(Err(e))) => {
-            eprintln!("mvmeter: {path} failed: {e:#}");
-            (
-                "500 Internal Server Error",
-                "text/plain",
-                format!("{e:#}\n"),
-            )
+/// Counts one open connection while it lives.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>) -> Self {
+        open.fetch_add(1, Ordering::Relaxed);
+        Slot(open.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A socket with one deadline for everything read from it and one for
+/// everything written, however the peer spreads its bytes out.
+struct Timed {
+    stream: TcpStream,
+    read_by: Instant,
+    /// Set by the first write.
+    write_by: Option<Instant>,
+}
+
+impl Timed {
+    fn new(stream: TcpStream) -> Self {
+        Timed {
+            stream,
+            read_by: Instant::now() + REQUEST_DEADLINE,
+            write_by: None,
         }
-        (_, None) => ("404 Not Found", "text/plain", "not found\n".into()),
+    }
+}
+
+fn left(by: Instant) -> std::io::Result<Option<Duration>> {
+    match by.saturating_duration_since(Instant::now()) {
+        Duration::ZERO => Err(std::io::ErrorKind::TimedOut.into()),
+        d => Ok(Some(d)),
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(left(self.read_by)?)?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let by = *self
+            .write_by
+            .get_or_insert_with(|| Instant::now() + REQUEST_DEADLINE + RESPONSE_DEADLINE);
+        self.stream.set_write_timeout(left(by)?)?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn handle<S: Read + Write>(mut stream: S, jobs: &mpsc::Sender<Job>) -> anyhow::Result<()> {
+    let Some(target) = read_request_target(&mut stream)? else {
+        return Ok(()); // a TCP health check
+    };
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (status, ctype, body) = if path == "/healthz" {
+        ("200 OK", "text/plain", "ok\n".into())
+    } else {
+        let (answer, wait) = mpsc::channel();
+        jobs.send(Job {
+            path: path.to_string(),
+            query: query.to_string(),
+            answer,
+        })
+        .context("server is stopping")?;
+        match wait.recv().context("server is stopping")? {
+            Some(Ok(r)) => ("200 OK", r.content_type, r.body),
+            Some(Err(e)) => {
+                eprintln!("mvmeter: {path} failed: {e:#}");
+                (
+                    "500 Internal Server Error",
+                    "text/plain",
+                    format!("{e:#}\n"),
+                )
+            }
+            None => ("404 Not Found", "text/plain", "not found\n".into()),
+        }
     };
     write!(
         stream,
@@ -104,20 +223,28 @@ fn handle<S: Read + Write>(
 }
 
 /// Read the request line and headers; return the request target (path and
-/// query string).
-fn read_request_target(stream: &mut impl Read) -> anyhow::Result<String> {
-    let mut reader = BufReader::new(stream);
+/// query string), or `None` if the peer closed without asking anything.
+fn read_request_target(stream: &mut impl Read) -> anyhow::Result<Option<String>> {
+    let mut reader = BufReader::new(stream.take(MAX_REQUEST));
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
     let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
     // Drain headers so the client sees a clean close.
     loop {
         let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
+        if reader.read_line(&mut h)? == 0 {
+            if reader.get_ref().limit() == 0 {
+                bail!("request headers over {MAX_REQUEST} bytes");
+            }
+            break;
+        }
+        if h == "\r\n" || h == "\n" {
             break;
         }
     }
-    Ok(path)
+    Ok(Some(path))
 }
 
 /// Parse `a=1&b=2` (no percent-decoding; our parameters are numbers).
@@ -324,6 +451,46 @@ mod tests {
             ..opts
         };
         assert!(post_json(&bad, "{}").is_err());
+    }
+
+    #[test]
+    fn a_slow_client_or_scrape_does_not_block_health_checks() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        let a = addr.clone();
+        thread::spawn(move || {
+            serve(&a, None, || {
+                thread::sleep(Duration::from_secs(3));
+                Ok(String::new())
+            })
+        });
+        thread::sleep(Duration::from_millis(100));
+        // One client never finishes its request, one waits for a scrape.
+        let mut stuck = TcpStream::connect(&addr).unwrap();
+        stuck.write_all(b"GET /metr").unwrap();
+        let mut scrape = TcpStream::connect(&addr).unwrap();
+        scrape.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.ends_with("ok\n"));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn oversized_headers_are_refused() {
+        let ok = b"GET /x?y HTTP/1.1\r\nA: b\r\n\r\n";
+        assert_eq!(
+            read_request_target(&mut &ok[..]).unwrap().as_deref(),
+            Some("/x?y")
+        );
+        assert_eq!(read_request_target(&mut &b""[..]).unwrap(), None);
+        let big = format!("GET / HTTP/1.1\r\n{}", "A: b\r\n".repeat(10_000));
+        assert!(read_request_target(&mut big.as_bytes()).is_err());
     }
 
     #[test]

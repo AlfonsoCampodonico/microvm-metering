@@ -22,9 +22,12 @@
 //! The hold lasts while either part does.
 
 use std::{
+    collections::HashSet,
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -96,15 +99,29 @@ impl Hold {
     /// part is gone for good. Returns whether anything is still held.
     pub fn refresh(&mut self) -> bool {
         if self.watched() {
-            match allocated_bytes(&self.paths) {
-                Some(n) => self.bytes = n,
-                None => {
-                    self.paths.clear();
-                    self.bytes = 0;
-                }
-            }
+            self.set_measured(allocated_bytes(&self.paths));
         }
         !self.is_empty()
+    }
+
+    /// Like [`Hold::refresh`], but gives up at `deadline`: `None`, and
+    /// nothing changes.
+    pub fn refresh_by(&mut self, deadline: Instant) -> Option<bool> {
+        if self.watched() {
+            self.set_measured(allocated_bytes_by(&self.paths, Some(deadline))?);
+        }
+        Some(!self.is_empty())
+    }
+
+    /// Store a measurement of `paths` ([`allocated_bytes`]).
+    pub fn set_measured(&mut self, bytes: Option<u64>) {
+        match bytes {
+            Some(n) => self.bytes = n,
+            None => {
+                self.paths.clear();
+                self.bytes = 0;
+            }
+        }
     }
 
     /// A restore or a new VMM consumed the uploaded copy.
@@ -116,15 +133,21 @@ impl Hold {
 /// Bytes allocated on disk by `paths`, walking directories (without
 /// following symlinks). `None` if none of them exists.
 pub fn allocated_bytes(paths: &[PathBuf]) -> Option<u64> {
+    allocated_bytes_by(paths, None).flatten()
+}
+
+/// [`allocated_bytes`], or `None` if `deadline` passed first.
+fn allocated_bytes_by(paths: &[PathBuf], deadline: Option<Instant>) -> Option<Option<u64>> {
     let mut any = false;
     let mut total = 0;
     for p in paths {
-        match walk(p) {
+        match walk(p, deadline) {
             Ok(n) => {
                 any = true;
                 total += n;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if deadline.is_some() && e.kind() == io::ErrorKind::TimedOut => return None,
             Err(e) => {
                 // Unreadable but present: count what we can and keep the hold.
                 eprintln!("mvmeter-agent: snapshot {}: {e}", p.display());
@@ -132,23 +155,82 @@ pub fn allocated_bytes(paths: &[PathBuf]) -> Option<u64> {
             }
         }
     }
-    any.then_some(total)
+    Some(any.then_some(total))
 }
 
-fn walk(p: &Path) -> io::Result<u64> {
+fn walk(p: &Path, deadline: Option<Instant>) -> io::Result<u64> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir() {
         return Ok(m.blocks() * 512);
     }
     let mut total = 0;
     for entry in fs::read_dir(p)? {
-        match walk(&entry?.path()) {
+        match walk(&entry?.path(), deadline) {
             Ok(n) => total += n,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
     Ok(total)
+}
+
+/// One finished measurement: sandbox, the paths measured, and the result
+/// of [`allocated_bytes`].
+type Measured = (String, Vec<PathBuf>, Option<u64>);
+
+/// One to do: sandbox and paths.
+type Job = (String, Vec<PathBuf>);
+
+/// Measures big snapshots on a thread of its own, one at a time. The thread
+/// starts with the first one.
+#[derive(Default)]
+pub struct Measurer {
+    worker: Option<(Sender<Job>, Receiver<Measured>)>,
+    pending: HashSet<String>,
+}
+
+impl Measurer {
+    /// Queue a measurement, unless one for `id` is already on its way.
+    pub fn start(&mut self, id: &str, paths: &[PathBuf]) {
+        if self.pending.contains(id) {
+            return;
+        }
+        let (jobs, _) = self.worker.get_or_insert_with(|| {
+            let (jobs, inbox) = mpsc::channel::<Job>();
+            let (out, results) = mpsc::channel();
+            std::thread::spawn(move || {
+                for (id, paths) in inbox {
+                    let bytes = allocated_bytes(&paths);
+                    if out.send((id, paths, bytes)).is_err() {
+                        return;
+                    }
+                }
+            });
+            (jobs, results)
+        });
+        if jobs.send((id.to_string(), paths.to_vec())).is_ok() {
+            self.pending.insert(id.to_string());
+        }
+    }
+
+    /// Measurements finished since the last call.
+    pub fn done(&mut self) -> Vec<Measured> {
+        let Some((_, results)) = &self.worker else {
+            return vec![];
+        };
+        let out: Vec<Measured> = results.try_iter().collect();
+        for (id, ..) in &out {
+            self.pending.remove(id);
+        }
+        out
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +297,31 @@ mod tests {
         assert_eq!(h.sizes(), (0, 40_000));
         h.release_object();
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn slow_measurements_finish_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("snap.mem");
+        fs::write(&mem, vec![1u8; 100_000]).unwrap();
+        let mut h = Hold {
+            paths: vec![mem],
+            bytes: 7,
+            object_bytes: 0,
+        };
+        assert_eq!(h.refresh_by(Instant::now()), None);
+        assert_eq!(h.bytes, 7, "the last known size stands");
+        let mut m = Measurer::default();
+        m.start("vm-1", &h.paths);
+        m.start("vm-1", &h.paths);
+        assert!(m.busy());
+        let mut got = vec![];
+        while m.busy() {
+            got.extend(m.done());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(got.len(), 1);
+        h.set_measured(got[0].2);
+        assert!(h.bytes >= 100_000);
     }
 }

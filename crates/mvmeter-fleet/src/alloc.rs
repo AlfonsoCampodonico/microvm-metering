@@ -33,6 +33,7 @@ pub const UNALLOCATED: &str = "(unallocated)";
 
 /// The `allocation` section of a price model file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AllocationConfig {
     /// Who owns cost: `tenant` (default), `session`, `task`, `sandbox`,
     /// `node`, `runtime` or `label:<key>`.
@@ -50,6 +51,7 @@ pub struct AllocationConfig {
 /// Per-sandbox VMM reservation, priced like pod overhead: CPU while
 /// running, memory while running or paused.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VmmOverhead {
     #[serde(default)]
     pub cpu_millis: u64,
@@ -61,6 +63,7 @@ pub struct VmmOverhead {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WarmPool {
     #[serde(rename = "match")]
     pub selector: Selector,

@@ -101,13 +101,79 @@ fn restore_starts_paused_and_restart_reports_running_vms() {
     emit(&restored, 2, "vm", "resumed");
     assert_eq!(next().kind, LifecycleKind::Resume);
 
-    // A new VMM reusing the ID truncates the file and starts over.
+    // A new VMM reusing the ID truncates the file and starts over. The old
+    // one never said it stopped.
     fs::write(&restored, "").unwrap();
     emit(&restored, 0, "vm", "booting");
+    let old = next();
+    assert_eq!(old.kind, LifecycleKind::Stop);
     let again = next();
+    assert!(old.at_ms <= again.at_ms);
     assert_eq!(
         (again.sandbox_id.as_str(), again.kind),
         ("rs", LifecycleKind::Start)
     );
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+fn cgroup(dir: &Path, populated: bool) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("cgroup.events"),
+        format!("populated {}\nfrozen 0\n", populated as u8),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_killed_vmm_stops_when_its_cgroup_empties() {
+    let dir = tempfile::tempdir().unwrap();
+    let cg = tempfile::tempdir().unwrap();
+    let rx = spawn(EventMonitorWatcher::new(dir.path(), cg.path()).unwrap());
+    let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for (id, remove) in [("emptied", false), ("removed", true)] {
+        let file = dir.path().join(format!("{id}.events"));
+        fs::write(&file, "").unwrap();
+        emit(&file, 0, "vm", "booting");
+        assert_eq!(next().kind, LifecycleKind::Start);
+        // Empty until the orchestrator puts the VMM in: not a stop.
+        cgroup(&cg.path().join(id), false);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        cgroup(&cg.path().join(id), true);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        if remove {
+            fs::remove_dir_all(cg.path().join(id)).unwrap();
+        } else {
+            cgroup(&cg.path().join(id), false);
+        }
+        let stop = next();
+        assert_eq!(
+            (stop.sandbox_id.as_str(), stop.kind),
+            (id, LifecycleKind::Stop)
+        );
+        // Exactly one, even if the file says it too.
+        emit(&file, 9, "vmm", "shutdown");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+}
+
+#[test]
+fn a_vmm_that_died_before_the_agent_started_is_not_metered() {
+    let dir = tempfile::tempdir().unwrap();
+    let cg = tempfile::tempdir().unwrap();
+    for (id, alive) in [("dead", false), ("live", true)] {
+        let file = dir.path().join(format!("{id}.events"));
+        fs::write(&file, "").unwrap();
+        emit(&file, 0, "vm", "booting");
+        cgroup(&cg.path().join(id), alive);
+    }
+    let rx = spawn(EventMonitorWatcher::new(dir.path(), cg.path()).unwrap());
+    let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ev.sandbox_id, "live");
+    cgroup(&cg.path().join("live"), false);
+    let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (ev.sandbox_id.as_str(), ev.kind),
+        ("live", LifecycleKind::Stop)
+    );
 }

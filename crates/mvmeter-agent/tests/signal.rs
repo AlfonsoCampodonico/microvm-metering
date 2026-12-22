@@ -85,3 +85,106 @@ fn sigterm_flushes_and_restart_meters_the_gap() {
     assert_eq!(all.len(), 3);
     assert!(checkpoint.exists());
 }
+
+/// Wait until `done`, or fail.
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn sigkill_and_a_failed_start_lose_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("intervals.jsonl");
+    let checkpoint = state.path().join("intervals.jsonl.open.json");
+    let cg = root.path().join("vm-1");
+    fs::create_dir(&cg).unwrap();
+    write(&cg, true, 1_000);
+    let mut a = agent(root.path(), &ledger);
+    wait_for("the running checkpoint", || {
+        fs::read_to_string(&checkpoint).is_ok_and(|t| t.contains("vm-1"))
+    });
+    a.kill().unwrap();
+    a.wait().unwrap();
+    assert!(read(&ledger).is_empty());
+
+    // Can't start: there is no such cgroup root.
+    let status = agent(&root.path().join("missing"), &ledger).wait().unwrap();
+    assert!(!status.success());
+
+    write(&cg, true, 51_000);
+    term(agent(root.path(), &ledger));
+    let all = read(&ledger);
+    assert_eq!(all[0].flags[0], "agent_restart");
+    let cpu: u64 = all.iter().map(|i| i.resources.cpu_usage_usec).sum();
+    assert_eq!(cpu, 50_000);
+}
+
+#[test]
+fn intervals_survive_a_ledger_that_cannot_be_written() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let checkpoint = state.path().join("cp.json");
+    let cg = root.path().join("vm-1");
+    fs::create_dir(&cg).unwrap();
+    write(&cg, true, 1_000);
+    let run = |ledger: &Path, cp: &Path| {
+        let child = Command::new(env!("CARGO_BIN_EXE_mvmeter-agent"))
+            .args(["--event-socket", "none", "--node", "n", "--cgroup-root"])
+            .arg(root.path())
+            .arg("--ledger")
+            .arg(ledger)
+            .arg("--checkpoint")
+            .arg(cp)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        child.wait_with_output().unwrap()
+    };
+    // The disk is full: the interval goes into the checkpoint.
+    assert!(run(Path::new("/dev/full"), &checkpoint).status.success());
+    let ledger = state.path().join("l.jsonl");
+    assert!(run(&ledger, &checkpoint).status.success());
+    let all = read(&ledger);
+    assert_eq!(all.len(), 3, "the kept one, the gap, and this run's");
+    assert!(all[0].flags.contains(&"agent_shutdown".to_string()));
+
+    // Neither can be written: it is printed, and the exit code says so.
+    let out = run(Path::new("/dev/full"), Path::new("/dev/null/cp.json"));
+    assert!(!out.status.success());
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(log
+        .lines()
+        .any(|l| serde_json::from_str::<UsageInterval>(l).is_ok()));
+}
+
+#[test]
+fn a_long_lived_sandbox_shows_up_while_running() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("intervals.jsonl");
+    let cg = root.path().join("vm-1");
+    fs::create_dir(&cg).unwrap();
+    write(&cg, true, 1_000);
+    let mut a = Command::new(env!("CARGO_BIN_EXE_mvmeter-agent"))
+        .args(["--event-socket", "none", "--rollover", "1s"])
+        .arg("--cgroup-root")
+        .arg(root.path())
+        .arg("--ledger")
+        .arg(&ledger)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("two rollovers", || read(&ledger).len() >= 2);
+    a.kill().unwrap();
+    a.wait().unwrap();
+    let all = read(&ledger);
+    assert_eq!(all[1].start_ms, all[0].end_ms);
+    assert_eq!(all[1].run_start_ms, Some(all[0].start_ms));
+}

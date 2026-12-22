@@ -17,6 +17,6 @@ pub mod whatif;
 pub use cost::{AllocationPolicy, CostRecord, Rollup};
 pub use idle::IdleStretches;
 pub use interval::{Identity, Resources, SandboxState, UsageInterval};
-pub use pricing::{Adjustment, BillingRules, PriceModel, Selector};
+pub use pricing::{Adjustment, BillingRules, FirstRun, PriceModel, Selector};
 pub use rate_card::RateCard;
 pub use tokens::{TokenCost, TokenPrice, TokenUsage};

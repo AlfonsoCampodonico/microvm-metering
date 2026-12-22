@@ -132,11 +132,14 @@ fn serve_follows_the_span_file() {
         .unwrap();
     let scrape = || -> String {
         for _ in 0..100 {
-            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-                    .unwrap();
-                let mut body = String::new();
-                s.read_to_string(&mut body).unwrap();
+            // A connection can also hit the probe socket above: a process
+            // another test is starting holds a copy of it for a moment.
+            let mut body = String::new();
+            let read = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut s| {
+                s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?;
+                s.read_to_string(&mut body)
+            });
+            if read.is_ok_and(|n| n > 0) {
                 return body;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));

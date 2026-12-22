@@ -142,7 +142,7 @@ impl Source for LocalSource {
             mem_bytes: host.mem_bytes,
             boot_ms: host.boot_ms,
             instance_id: self.instance_id.clone(),
-            max_seq: db.read_page(i64::MAX, 1)?.max,
+            max_seq: db.max_seq()?,
         })
     }
 

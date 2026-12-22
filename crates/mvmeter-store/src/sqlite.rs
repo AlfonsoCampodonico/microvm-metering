@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use mvmeter_core::UsageInterval;
+use mvmeter_core::{FirstRun, UsageInterval};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::{Error, Result};
@@ -36,7 +36,8 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('ledger_id', lower(hex(randomblo
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Page {
     pub intervals: Vec<UsageInterval>,
-    /// `seq` of the last interval in `intervals`: the cursor for the next page.
+    /// The cursor for the next page: `seq` of the last interval in
+    /// `intervals`, or `max` once everything has been read.
     pub next: i64,
     /// Highest `seq` in the ledger when the page was read.
     pub max: i64,
@@ -46,8 +47,8 @@ pub struct Page {
 ///
 /// `body` holds the interval exactly as the JSON-lines ledger would, so new
 /// fields need no migration; the other columns exist to be queried.
-/// `seq` only grows (AUTOINCREMENT), which is what [`SqliteLedger::read_after`]
-/// relies on.
+/// `seq` only grows (AUTOINCREMENT), which is what readers that keep a
+/// cursor rely on.
 pub struct SqliteLedger {
     conn: Connection,
 }
@@ -129,11 +130,7 @@ impl SqliteLedger {
     /// Intervals inserted after `seq`, and the highest `seq` in the ledger
     /// (`after` itself if nothing is newer, lower if the file was replaced).
     pub fn read_after(&self, seq: i64) -> Result<(Vec<UsageInterval>, i64)> {
-        let max: i64 =
-            self.conn
-                .query_row("SELECT COALESCE(MAX(seq), 0) FROM intervals", [], |r| {
-                    r.get(0)
-                })?;
+        let max = self.max_seq()?;
         if max <= seq {
             return Ok((Vec::new(), max));
         }
@@ -148,15 +145,10 @@ impl SqliteLedger {
     }
 
     /// Up to `limit` intervals inserted after `seq`, oldest first, with the
-    /// `seq` of the last one returned (`seq` itself if none) and the highest
-    /// `seq` in the ledger. Fetch again from the returned cursor until it
+    /// cursor for the next page and the highest `seq` in the ledger. Fetch again from the returned cursor until it
     /// reaches the maximum.
     pub fn read_page(&self, seq: i64, limit: u32) -> Result<Page> {
-        let max: i64 =
-            self.conn
-                .query_row("SELECT COALESCE(MAX(seq), 0) FROM intervals", [], |r| {
-                    r.get(0)
-                })?;
+        let max = self.max_seq()?;
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, body FROM intervals WHERE seq > ?1 ORDER BY seq LIMIT ?2",
         )?;
@@ -169,6 +161,11 @@ impl SqliteLedger {
             let (s, body) = row?;
             intervals.push(serde_json::from_str(&body)?);
             next = s;
+        }
+        if intervals.len() < limit as usize {
+            // Everything up to `max` has been read; the last rows may have
+            // been pruned, so `max` can lie past the last one returned.
+            next = next.max(max);
         }
         Ok(Page {
             intervals,
@@ -186,19 +183,71 @@ impl SqliteLedger {
         rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
     }
 
-    /// ID of the sandbox's first interval (earliest start, then earliest
-    /// insert), the one `PriceModel::price_all` applies `minimum_secs` to.
-    /// Lets a reader that sees only new rows price them as a full read would.
-    pub fn first_interval_id(&self, sandbox_id: &str) -> Result<Option<String>> {
+    /// The highest `seq` ever given out. Unlike `MAX(seq)` it does not go
+    /// back when rows are pruned.
+    pub fn max_seq(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row(
-                "SELECT interval_id FROM intervals WHERE sandbox_id = ?1
-                 ORDER BY start_ms, seq LIMIT 1",
-                [sandbox_id],
+                "SELECT seq FROM sqlite_sequence WHERE name = 'intervals'",
+                [],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// The sandbox's first stretch in one state, the one `PriceModel::price`
+    /// applies `minimum_secs` to. Lets a reader that sees only some rows
+    /// price them as a full read would.
+    pub fn first_run(&self, sandbox_id: &str) -> Result<Option<FirstRun>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT body FROM intervals WHERE sandbox_id = ?1 ORDER BY start_ms, seq LIMIT 1",
+        )?;
+        let body: Option<String> = stmt.query_row([sandbox_id], |r| r.get(0)).optional()?;
+        body.map(|b| Ok(FirstRun::new(&serde_json::from_str(&b)?)))
+            .transpose()
+    }
+
+    /// A sandbox's intervals that started at or after `from_ms`.
+    pub fn read_sandbox_from(&self, sandbox_id: &str, from_ms: u64) -> Result<Vec<UsageInterval>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT body FROM intervals WHERE sandbox_id = ?1 AND start_ms >= ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![sandbox_id, to_i64(from_ms)], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
+    }
+
+    /// Delete the intervals of up to `limit` sandboxes whose intervals all
+    /// ended before `cutoff_ms`. A sandbox that is still in use keeps its
+    /// whole history, so its first interval (and with it `minimum_secs`)
+    /// never moves. Returns the sandboxes and intervals deleted; call again
+    /// until it returns no sandboxes.
+    pub fn prune(&mut self, cutoff_ms: u64, limit: u32) -> Result<(usize, usize)> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT DISTINCT a.sandbox_id FROM intervals a WHERE a.end_ms < ?1
+                 AND NOT EXISTS (SELECT 1 FROM intervals b
+                                 WHERE b.sandbox_id = a.sandbox_id AND b.end_ms >= ?1)
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![to_i64(cutoff_ms), limit], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let tx = self.conn.transaction()?;
+        let mut rows = 0;
+        for id in &ids {
+            rows += tx.execute(
+                "DELETE FROM intervals WHERE sandbox_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM intervals
+                                 WHERE sandbox_id = ?1 AND end_ms >= ?2)",
+                params![id, to_i64(cutoff_ms)],
+            )?;
+        }
+        tx.commit()?;
+        Ok((ids.len(), rows))
     }
 
     /// A random ID created with the ledger file. A replaced or recreated
@@ -274,6 +323,70 @@ pub fn insert(conn: &Connection, i: &UsageInterval) -> Result<bool> {
         body,
     ])?;
     Ok(n == 1)
+}
+
+/// A SQLite ledger opened for following: notices when another file takes
+/// the path's place, which an open connection would otherwise hide.
+pub struct LedgerFile {
+    path: PathBuf,
+    ledger: SqliteLedger,
+    ledger_id: String,
+    file: Option<(u64, u64)>,
+}
+
+impl LedgerFile {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = file_id(path);
+        let ledger = SqliteLedger::open_existing(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            ledger_id: ledger.ledger_id()?,
+            ledger,
+            file,
+        })
+    }
+
+    /// Reopen the file if it was replaced; true if this is now another
+    /// ledger. While the path is missing the old file is kept.
+    pub fn refresh(&mut self) -> Result<bool> {
+        let now = file_id(&self.path);
+        if now.is_some() && now != self.file {
+            let old = std::mem::take(&mut self.ledger_id);
+            match Self::open(&self.path) {
+                Ok(f) => *self = f,
+                Err(e) => {
+                    self.ledger_id = old;
+                    return Err(e);
+                }
+            }
+            return Ok(self.ledger_id != old);
+        }
+        // Overwritten in place.
+        let id = self.ledger.ledger_id()?;
+        let changed = id != self.ledger_id;
+        self.ledger_id = id;
+        Ok(changed)
+    }
+
+    pub fn ledger(&self) -> &SqliteLedger {
+        &self.ledger
+    }
+
+    pub fn ledger_id(&self) -> &str {
+        &self.ledger_id
+    }
+}
+
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 fn to_i64(ms: u64) -> i64 {

@@ -168,6 +168,7 @@ mod tests {
                 ..Default::default()
             },
             flags: vec![],
+            run_start_ms: None,
         }
     }
 

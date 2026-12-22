@@ -65,7 +65,11 @@ fn intervals_carry_cpu_io_memory_and_network_deltas() {
     let cg = tempfile::tempdir().unwrap();
     let sys = tempfile::tempdir().unwrap();
     let ids = tempfile::tempdir().unwrap();
-    fs::write(ids.path().join("vm-1.json"), r#"{"vcpus":1,"tap":"tap-1"}"#).unwrap();
+    fs::write(
+        ids.path().join("vm-1.json"),
+        r#"{"vcpus":1,"mem_mib":64,"tap":"tap-1"}"#,
+    )
+    .unwrap();
     let mut c = Collector::new("node-a", "firecracker")
         .with_identity_dir(ids.path())
         .with_sys_class_net(sys.path())
@@ -154,7 +158,7 @@ fn missing_controllers_read_as_zero() {
     assert_eq!(i.resources.io_write_bytes, 0);
     assert_eq!(i.resources.mem_peak_bytes, 0);
     assert_eq!(i.resources.net_rx_bytes, 0);
-    assert!(i.flags.is_empty());
+    assert_eq!(i.flags, ["alloc_unknown"]);
 }
 
 #[test]

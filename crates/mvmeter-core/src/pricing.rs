@@ -23,21 +23,24 @@
 //! `tokens` prices model calls (see [`crate::tokens`]). They are list
 //! prices: `adjustments` apply to sandbox usage only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CostRecord, RateCard, TokenCost, TokenPrice, TokenUsage, UsageInterval};
+use crate::{CostRecord, RateCard, SandboxState, TokenCost, TokenPrice, TokenUsage, UsageInterval};
 
 /// How billable time is derived from wall-clock time.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BillingRules {
     /// Round each interval's duration up to a multiple of this many seconds.
+    /// Intervals split by the agent (see `UsageInterval::run_start_ms`)
+    /// round as one.
     /// `0` (the default) bills exact milliseconds.
     #[serde(default)]
     pub granularity_secs: u64,
-    /// Bill at least this many seconds per sandbox. Applied to an interval
-    /// only when it is the sandbox's first one (see [`PriceModel::price`]).
+    /// Bill at least this many seconds per sandbox, applied to its first
+    /// stretch in one state (see [`PriceModel::price`]).
     #[serde(default)]
     pub minimum_secs: u64,
     /// Leave pod overhead (`overhead_cpu_millis`, `overhead_mem_bytes`)
@@ -62,9 +65,67 @@ impl BillingRules {
     }
 }
 
+/// The first stretch of a sandbox, which is what `minimum_secs` applies to:
+/// its earliest interval plus any that continue it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirstRun {
+    start_ms: u64,
+    state: SandboxState,
+    /// Whether the interval that began the stretch has been seen.
+    head: Option<String>,
+}
+
+impl FirstRun {
+    pub fn new(i: &UsageInterval) -> Self {
+        Self {
+            start_ms: i.run_start(),
+            state: i.state,
+            head: i.run_start_ms.is_none().then(|| i.interval_id.clone()),
+        }
+    }
+
+    /// Whether `i` belongs to an earlier stretch than this one.
+    pub fn starts_after(&self, i: &UsageInterval) -> bool {
+        i.run_start() < self.start_ms
+    }
+
+    /// Whether `i` is part of this stretch.
+    pub fn covers(&self, i: &UsageInterval) -> bool {
+        i.run_start() == self.start_ms
+            && i.state == self.state
+            && (i.run_start_ms.is_some() || self.head.as_ref().is_none_or(|h| *h == i.interval_id))
+    }
+
+    /// Take note of `i`, which this stretch covers.
+    pub fn extend(&mut self, i: &UsageInterval) {
+        if i.run_start_ms.is_none() {
+            self.head.get_or_insert_with(|| i.interval_id.clone());
+        }
+    }
+
+    /// The first stretch of every sandbox in `intervals`.
+    pub fn index<'a>(
+        intervals: impl IntoIterator<Item = &'a UsageInterval>,
+    ) -> HashMap<String, FirstRun> {
+        let mut out: HashMap<String, FirstRun> = HashMap::new();
+        for i in intervals {
+            match out.get_mut(&i.sandbox_id) {
+                None => {
+                    out.insert(i.sandbox_id.clone(), FirstRun::new(i));
+                }
+                Some(f) if f.starts_after(i) => *f = FirstRun::new(i),
+                Some(f) if f.covers(i) => f.extend(i),
+                Some(_) => {}
+            }
+        }
+        out
+    }
+}
+
 /// Which intervals an [`Adjustment`] applies to. Every field that is set must
 /// match; an empty selector matches everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Selector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
@@ -97,6 +158,7 @@ impl Selector {
 /// A discount or markup: every cost component of a matching interval is
 /// multiplied by `multiplier`. Multiple matching adjustments compound.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Adjustment {
     pub name: String,
     #[serde(default, rename = "match")]
@@ -106,6 +168,7 @@ pub struct Adjustment {
 
 /// Full pricing configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PriceModel {
     /// ISO 4217 code, used as a label on exported metrics.
     #[serde(default = "default_currency")]
@@ -151,27 +214,33 @@ impl From<RateCard> for PriceModel {
     }
 }
 
-/// Either file shape: a full price model or a bare rate card.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AnyPricing {
-    Model(PriceModel),
-    Card(RateCard),
-}
-
 impl PriceModel {
     /// Parse a price model, accepting a bare rate card too.
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
-        Ok(match serde_json::from_str::<AnyPricing>(s)? {
-            AnyPricing::Model(m) => m,
-            AnyPricing::Card(c) => c.into(),
-        })
+        // Tell the shapes apart by their one mandatory key each, so a typo
+        // is reported by name and not as "matches neither".
+        let mut v: serde_json::Value = serde_json::from_str(s)?;
+        if v.get("default").is_none() && v.get("node_type").is_some() {
+            return serde_json::from_str::<RateCard>(s).map(Into::into);
+        }
+        // `allocation` configures the fleet reports and is checked there.
+        if let Some(o) = v.as_object_mut() {
+            o.remove("allocation");
+        }
+        serde_json::from_value(v)
     }
 
     /// Check that every node maps to a known rate card and multipliers are
     /// sane. Returns a list of problems; empty means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut errs = Vec::new();
+        let mut types = std::collections::BTreeSet::new();
+        for c in std::iter::once(&self.default).chain(&self.rate_cards) {
+            errs.extend(c.validate());
+            if !types.insert(&c.node_type) {
+                errs.push(format!("node_type {:?} has two rate cards", c.node_type));
+            }
+        }
         for (node, ty) in &self.nodes {
             if self.card_by_type(ty).is_none() {
                 errs.push(format!("node {node:?} maps to unknown node_type {ty:?}"));
@@ -228,12 +297,23 @@ impl PriceModel {
             .product()
     }
 
-    /// Price one interval. `first_interval` says whether this is the first
-    /// interval seen for its sandbox, which is where `minimum_secs` applies.
-    pub fn price(&self, i: &UsageInterval, first_interval: bool) -> CostRecord {
-        let secs = self
-            .billing
-            .billable_secs(i.duration_secs(), first_interval);
+    /// Price one interval. `first_run` says whether it is part of its
+    /// sandbox's first stretch (see [`FirstRun`]), which is where
+    /// `minimum_secs` applies.
+    ///
+    /// An interval that continues an earlier one pays what the whole stretch
+    /// costs so far less what the earlier part paid, so splitting a stretch
+    /// never changes its total.
+    pub fn price(&self, i: &UsageInterval, first_run: bool) -> CostRecord {
+        let secs = match i.run_start_ms {
+            None => self.billing.billable_secs(i.duration_secs(), first_run),
+            Some(_) => {
+                let before = i.start_ms.saturating_sub(i.run_start()) as f64 / 1000.0;
+                let upto = i.end_ms.max(i.start_ms).saturating_sub(i.run_start()) as f64 / 1000.0;
+                self.billing.billable_secs(upto, first_run)
+                    - self.billing.billable_secs(before, first_run)
+            }
+        };
         let mut c = CostRecord::price_secs(i, self.card_for(&i.node), secs);
         if self.billing.exclude_overhead {
             c.overhead = 0.0;
@@ -245,24 +325,22 @@ impl PriceModel {
         c
     }
 
-    /// Price a batch of intervals, applying `minimum_secs` to the earliest
-    /// interval of each sandbox. Output order matches input order.
+    /// Price a batch of intervals, applying `minimum_secs` to the first
+    /// stretch of each sandbox. Output order matches input order.
     pub fn price_all(&self, intervals: &[UsageInterval]) -> Vec<CostRecord> {
-        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
-        for (n, i) in intervals.iter().enumerate() {
-            first
-                .entry(&i.sandbox_id)
-                .and_modify(|f| {
-                    if i.start_ms < intervals[*f].start_ms {
-                        *f = n;
-                    }
-                })
-                .or_insert(n);
-        }
+        self.price_with(intervals, &FirstRun::index(intervals))
+    }
+
+    /// Like [`PriceModel::price_all`] when `intervals` is only part of a
+    /// ledger: `first` holds each sandbox's first stretch in all of it.
+    pub fn price_with(
+        &self,
+        intervals: &[UsageInterval],
+        first: &HashMap<String, FirstRun>,
+    ) -> Vec<CostRecord> {
         intervals
             .iter()
-            .enumerate()
-            .map(|(n, i)| self.price(i, first.get(i.sandbox_id.as_str()) == Some(&n)))
+            .map(|i| self.price(i, first.get(&i.sandbox_id).is_some_and(|f| f.covers(i))))
             .collect()
     }
 }
@@ -302,6 +380,7 @@ mod tests {
                 ..Default::default()
             },
             flags: vec![],
+            run_start_ms: None,
         }
     }
 
@@ -358,6 +437,56 @@ mod tests {
         let cs = m.price_all(&is);
         assert_eq!(cs[0].compute, 10.0);
         assert_eq!(cs[1].compute, 60.0);
+    }
+
+    #[test]
+    fn splitting_a_run_does_not_change_its_price() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.billing.minimum_secs = 60;
+        m.billing.granularity_secs = 10;
+        let whole = m.price_all(&[interval("s", "n", "t", 0, 113_000)])[0].total();
+        assert_eq!(whole, 120.0);
+        let mut b = interval("s", "n", "t", 12_000, 47_000);
+        b.run_start_ms = Some(0);
+        let mut c = interval("s", "n", "t", 47_000, 113_000);
+        c.run_start_ms = Some(0);
+        let parts = [interval("s", "n", "t", 0, 12_000), b, c];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let is: Vec<_> = order.iter().map(|n| parts[*n].clone()).collect();
+            let sum: f64 = m.price_all(&is).iter().map(|c| c.total()).sum();
+            assert_eq!(sum, whole, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_does_not_move_the_minimum() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.billing.minimum_secs = 60;
+        let all = vec![
+            interval("s", "n", "t", 0, 90_000),
+            interval("s", "n", "t", 200_000, 201_000),
+        ];
+        let first = FirstRun::index(&all);
+        assert_eq!(m.price_with(&all[1..], &first)[0].total(), 1.0);
+    }
+
+    #[test]
+    fn typos_and_bad_prices_are_refused() {
+        let base = r#""default":{"node_type":"x","vcpu_second":1,"gib_second":0,"gb_month_stored":0,"gb_egress":0}"#;
+        for bad in [
+            r#""billing":{"minimum_sec":60}"#,
+            r#""adjustment":[]"#,
+            r#""adjustments":[{"name":"a","match":{"tennant":"t"},"multiplier":1}]"#,
+        ] {
+            let e = PriceModel::from_json(&format!("{{{base},{bad}}}")).unwrap_err();
+            assert!(e.to_string().contains("unknown field"), "{e}");
+        }
+        for v in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(PriceModel::from(card("a", v)).validate().len(), 1);
+        }
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.rate_cards.push(card("a", 2.0));
+        assert_eq!(m.validate().len(), 1);
     }
 
     #[test]

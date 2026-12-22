@@ -24,7 +24,9 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter},
-    cgroup, now_ms,
+    cgroup,
+    checkpoint::inode,
+    now_ms,
 };
 
 pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup/firecracker";
@@ -32,6 +34,8 @@ pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup/firecracker";
 struct Watched {
     id: String,
     path: PathBuf,
+    /// Tells a cgroup recreated under the same name from this one.
+    ino: Option<u64>,
     running: bool,
     /// The cgroup freezer has stopped every task (reported as a pause).
     frozen: bool,
@@ -68,16 +72,49 @@ impl CgroupWatcher {
             pending: VecDeque::new(),
             buf: vec![0; 64 * 1024],
         };
-        let mut existing: Vec<String> = fs::read_dir(&w.root)?
+        for id in w.children()? {
+            w.track(&id, true)?;
+        }
+        Ok(w)
+    }
+
+    fn children(&self) -> io::Result<Vec<String>> {
+        let mut out: Vec<String> = fs::read_dir(&self.root)?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
             .filter_map(|e| e.file_name().to_str().map(String::from))
             .collect();
-        existing.sort();
-        for id in existing {
-            w.track(&id, true)?;
+        out.sort();
+        Ok(out)
+    }
+
+    /// The kernel dropped events (its queue was full): compare everything
+    /// with what is there now.
+    pub fn rescan(&mut self) -> io::Result<()> {
+        eprintln!("mvmeter-agent: firecracker: inotify queue overflowed; rescanning");
+        let gone: Vec<String> = self
+            .sandboxes
+            .values()
+            .filter(|w| inode(&w.path).is_none() || inode(&w.path) != w.ino)
+            .map(|w| w.id.clone())
+            .collect();
+        for id in gone {
+            // Closed first, so a recreated one starts after it.
+            self.untrack(&id);
         }
-        Ok(w)
+        let known: Vec<WatchDescriptor> = self.sandboxes.keys().cloned().collect();
+        for wd in known {
+            self.refresh(&wd, false);
+        }
+        for id in self.children()? {
+            let seen = self.pending.len();
+            self.track(&id, false)?;
+            // One that is running began some time before now.
+            for ev in self.pending.iter_mut().skip(seen) {
+                ev.partial_start |= ev.kind == LifecycleKind::Start && !ev.missed_start;
+            }
+        }
+        Ok(())
     }
 
     /// Watch a sandbox cgroup and emit `Start` if it is already populated.
@@ -101,6 +138,7 @@ impl CgroupWatcher {
             wd.clone(),
             Watched {
                 id: id.to_string(),
+                ino: inode(&path),
                 path,
                 running: false,
                 frozen: false,
@@ -217,6 +255,10 @@ impl CgroupWatcher {
             .collect();
         self.buf = buf;
         for (wd, mask, name) in events {
+            if mask.contains(EventMask::Q_OVERFLOW) {
+                self.rescan()?;
+                continue;
+            }
             if wd == self.root_wd {
                 let Some(name) = name else { continue };
                 if !mask.contains(EventMask::ISDIR) {

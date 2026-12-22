@@ -33,9 +33,15 @@ pub fn load(path: &Path) -> anyhow::Result<Option<Checkpoint>> {
     }))
 }
 
-/// Write the checkpoint atomically (temp file, fsync, rename), so a crash
-/// leaves either the old cursor or the new one.
+/// Write the checkpoint; see [`write_atomic`].
 pub fn save(path: &Path, c: &Checkpoint) -> anyhow::Result<()> {
+    let body = json!({ "ledger_id": c.ledger_id, "seq": c.seq });
+    write_atomic(path, &body.to_string())
+}
+
+/// Replace a file atomically (temp file, fsync, rename), so a crash leaves
+/// either the old content or the new one.
+pub fn write_atomic(path: &Path, body: &str) -> anyhow::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -43,7 +49,6 @@ pub fn save(path: &Path, c: &Checkpoint) -> anyhow::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    let body = json!({ "ledger_id": c.ledger_id, "seq": c.seq });
     let mut f =
         std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
     writeln!(f, "{body}")?;

@@ -11,6 +11,19 @@ const TAP_SEARCH_EVERY: Duration = Duration::from_secs(1);
 const SETTLE_AFTER: Duration = Duration::from_secs(2);
 /// How often to measure snapshots on disk and notice deleted ones.
 const SNAPSHOT_CHECK_EVERY: Duration = Duration::from_secs(30);
+/// The same while a big snapshot is being measured in the background.
+const SNAPSHOT_RESULT_EVERY: Duration = Duration::from_secs(1);
+/// How soon after a change the checkpoint is rewritten: what a crash can
+/// lose of it.
+const CHECKPOINT_AFTER: Duration = Duration::from_secs(2);
+/// The same while many intervals wait for the ledger, since each write
+/// then holds them all.
+const CHECKPOINT_AFTER_BACKLOG: Duration = Duration::from_secs(30);
+/// How often to read every open sandbox's counters for the checkpoint, and
+/// to look for intervals to roll over.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
+/// How often `--retain` deletes old intervals.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -18,7 +31,7 @@ use mvmeter_agent::{
     adapter::{self, Feed},
     checkpoint::{self, Checkpoint},
     cloud_hypervisor, firecracker, kata, kube,
-    ledger::Ledger,
+    ledger::{self, Ledger, Writer},
     notify::{self, Notification},
     pod, shutdown, Collector, IdleSampler,
 };
@@ -78,8 +91,8 @@ struct RunArgs {
     #[arg(long, default_value = "/var/lib/mvmeter/intervals.db")]
     ledger: PathBuf,
 
-    /// Where to keep the sandboxes still open at shutdown, so the next run
-    /// meters the time the agent was down. Defaults to
+    /// Where to keep the sandboxes that are open, so the next run meters
+    /// the time since, whether the agent was stopped or killed. Defaults to
     /// `<ledger>.open.json`; `none` turns it off.
     #[arg(long)]
     checkpoint: Option<PathBuf>,
@@ -104,8 +117,42 @@ struct RunArgs {
     #[arg(long, env = "MVMETER_IDLE_BELOW", default_value_t = 5.0)]
     idle_below: f64,
 
+    /// Close and reopen intervals that have been open this long, so the
+    /// ledger shows what a long-lived sandbox costs before it stops. Billing
+    /// rules still treat the parts as one. `off` turns it off.
+    #[arg(long, env = "MVMETER_ROLLOVER", default_value = "1h", value_parser = parse_period)]
+    rollover: Duration,
+
+    /// Delete sandboxes from the SQLite ledger once all of their intervals
+    /// are this old, e.g. 90d. Keep it well above the longest time your
+    /// exporter or fleet aggregator can be down. `off` keeps everything.
+    #[arg(long, env = "MVMETER_RETAIN", default_value = "off", value_parser = parse_period)]
+    retain: Duration,
+
     #[command(flatten)]
     kube: KubeArgs,
+}
+
+/// `30s`, `15m`, `1h`, `90d`; `off` or `0` is zero.
+fn parse_period(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    if s == "off" || s == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let bad = || format!("bad duration {s:?}; e.g. 30m, 1h, 90d, off");
+    let (num, unit) = s.split_at(s.trim_end_matches(char::is_alphabetic).len());
+    let n: u64 = num.parse().map_err(|_| bad())?;
+    let secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(bad()),
+    };
+    match n.checked_mul(secs) {
+        Some(0) | None => Err(bad()),
+        Some(t) => Ok(Duration::from_secs(t)),
+    }
 }
 
 /// `500ms`, `1s`, `2m`; `off` or `0` is zero (sampler off).
@@ -198,6 +245,12 @@ struct KubeArgs {
     /// Use the pod's namespace as the tenant when no tenant key is set.
     #[arg(long, env = "MVMETER_TENANT_FROM_NAMESPACE")]
     tenant_from_namespace: bool,
+
+    /// Always use the pod's namespace as the tenant, and ignore tenant keys.
+    /// Anyone who can create a pod chooses its annotations, so use this
+    /// where namespaces belong to customers.
+    #[arg(long, env = "MVMETER_TENANT_NAMESPACE_ONLY")]
+    tenant_namespace_only: bool,
 }
 
 impl KubeArgs {
@@ -216,6 +269,7 @@ impl KubeArgs {
             task_keys: nonempty(&self.task_keys),
             copy_keys: nonempty(&self.pod_labels),
             tenant_from_namespace: self.tenant_from_namespace,
+            tenant_namespace_only: self.tenant_namespace_only,
         }
     }
 }
@@ -305,22 +359,34 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         None if args.ledger.as_os_str() == "-" => None,
         None => Some(checkpoint::default_path(&args.ledger)),
     };
+    let stdout = args.ledger.as_os_str() == "-";
+    if !args.retain.is_zero()
+        && (stdout || mvmeter_store::Format::detect(&args.ledger) != mvmeter_store::Format::Sqlite)
+    {
+        bail!("--retain needs a SQLite ledger (*.db)");
+    }
+    // Read, not taken: it stays until this run has something newer.
     let mut resumed = checkpoint_path
         .as_deref()
-        .map(checkpoint::take)
+        .map(checkpoint::load)
         .unwrap_or_default();
+    if !stdout {
+        ledger::drop_covered(&args.ledger, &mut resumed)
+            .with_context(|| format!("reading ledger {}", args.ledger.display()))?;
+    }
     if !resumed.open.is_empty() {
         eprintln!(
             "mvmeter-agent: carrying {} open sandboxes over from the last run",
             resumed.open.len()
         );
     }
-    let mut ledger = if args.ledger.as_os_str() == "-" {
+    let ledger = if stdout {
         Ledger::stdout()
     } else {
         Ledger::open(&args.ledger)
             .with_context(|| format!("opening ledger {}", args.ledger.display()))?
     };
+    let mut ledger = Writer::new(ledger, stdout);
 
     let (tx, rx) = mpsc::channel();
     let mut runtimes: Vec<(&'static str, PathBuf)> = Vec::new();
@@ -416,6 +482,21 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         })
         .collect();
 
+    for i in std::mem::take(&mut resumed.unwritten) {
+        ledger.append(i)?;
+    }
+    if !args.retain.is_zero() {
+        spawn_pruner(args.ledger.clone(), args.retain);
+    }
+    let mut store = CheckpointFile {
+        path: checkpoint_path,
+        others: resumed,
+        last: Instant::now(),
+        failing: false,
+    };
+    // Replaces the last run's checkpoint before anything new is metered.
+    store.write(&collectors, &ledger);
+
     // Runs until an adapter stops: without it, intervals would go missing,
     // so exit and let the supervisor restart the agent.
     let mut stopped = None;
@@ -424,27 +505,55 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut last_search = Instant::now();
     let mut last_idle = Instant::now();
     let mut last_snapshot_check = Instant::now();
+    let mut last_beat = Instant::now();
+    let beat_every = match args.rollover {
+        Duration::ZERO => HEARTBEAT_EVERY,
+        r => r.min(HEARTBEAT_EVERY),
+    };
+    // Something changed since the checkpoint was written.
+    let mut dirty = false;
     loop {
         // While some sandbox's taps are still unknown, wake at least once a
         // second to look for them; while carried sandboxes are unsettled,
-        // wake when they are due; otherwise just wait for the next event.
-        let searching = collectors.values().any(|c| c.searching_taps() > 0);
-        let mut wait = None;
-        if searching {
-            wait = Some(TAP_SEARCH_EVERY.saturating_sub(last_search.elapsed()));
+        // wake when they are due; and so on. With nothing to do, just wait
+        // for the next event.
+        let mut wait: Option<Duration> = None;
+        let mut wake_in = |every: Duration, last: Instant| {
+            let due = every.saturating_sub(last.elapsed());
+            wait = Some(wait.map_or(due, |w| w.min(due)));
+        };
+        if collectors.values().any(|c| c.searching_taps() > 0) {
+            wake_in(TAP_SEARCH_EVERY, last_search);
         }
         if !settled {
-            let due = SETTLE_AFTER.saturating_sub(started.elapsed());
-            wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
+            wake_in(SETTLE_AFTER, started);
         }
         if collectors.values().any(|c| c.sampling_idle()) {
-            let due = idle_every.saturating_sub(last_idle.elapsed());
-            wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
+            wake_in(idle_every, last_idle);
         }
         let snapshots = collectors.values().any(|c| c.watching_snapshots());
+        let check_every = match collectors.values().any(|c| c.measuring_snapshots()) {
+            true => SNAPSHOT_RESULT_EVERY,
+            false => SNAPSHOT_CHECK_EVERY,
+        };
         if snapshots {
-            let due = SNAPSHOT_CHECK_EVERY.saturating_sub(last_snapshot_check.elapsed());
-            wait = Some(wait.map_or(due, |w: Duration| w.min(due)));
+            wake_in(check_every, last_snapshot_check);
+        }
+        let metering = collectors
+            .values()
+            .any(|c| c.open_count() + c.carried_count() > 0);
+        if metering {
+            wake_in(beat_every, last_beat);
+        }
+        if let Some(due) = ledger.retry_in() {
+            wake_in(due, Instant::now());
+        }
+        let checkpoint_after = match ledger.waiting().len() {
+            0..1000 => CHECKPOINT_AFTER,
+            _ => CHECKPOINT_AFTER_BACKLOG,
+        };
+        if dirty {
+            wake_in(checkpoint_after, store.last);
         }
         let feed = if let Some(wait) = wait {
             match rx.recv_timeout(wait) {
@@ -458,12 +567,13 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
                 Err(_) => break,
             }
         };
+        let mut closed = Vec::new();
         match feed {
             Some(Feed::Event(rt, ev)) => {
                 if let Some(collector) = collectors.get_mut(rt) {
-                    if let Some(interval) = collector.handle(&ev) {
-                        ledger.append(&interval)?;
-                    }
+                    closed.extend(collector.handle(&ev));
+                    closed.extend(collector.take_extra());
+                    dirty = true;
                 }
             }
             Some(Feed::Ended(rt)) => {
@@ -479,79 +589,189 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             }
             None => {}
         }
+        let now = mvmeter_agent::now_ms();
         if !settled && started.elapsed() >= SETTLE_AFTER {
             for c in collectors.values_mut() {
-                for interval in c.settle_carried() {
-                    ledger.append(&interval)?;
-                }
+                closed.extend(c.settle_carried());
             }
             settled = true;
+            dirty = true;
         }
         if last_search.elapsed() >= TAP_SEARCH_EVERY {
-            let now = mvmeter_agent::now_ms();
             for c in collectors.values_mut() {
                 c.discover_taps(now);
             }
             last_search = Instant::now();
         }
         if !idle_every.is_zero() && last_idle.elapsed() >= idle_every {
-            let now = mvmeter_agent::now_ms();
             for c in collectors.values_mut() {
                 c.sample_idle(now);
             }
             last_idle = Instant::now();
         }
-        if snapshots && last_snapshot_check.elapsed() >= SNAPSHOT_CHECK_EVERY {
-            let now = mvmeter_agent::now_ms();
+        if snapshots && last_snapshot_check.elapsed() >= check_every {
             for c in collectors.values_mut() {
-                for interval in c.check_snapshots(now) {
-                    ledger.append(&interval)?;
-                }
+                closed.extend(c.check_snapshots(now));
             }
             last_snapshot_check = Instant::now();
         } else if !snapshots {
             last_snapshot_check = Instant::now();
+        }
+        if last_beat.elapsed() >= beat_every {
+            for c in collectors.values_mut() {
+                if !args.rollover.is_zero() {
+                    closed.extend(c.roll_over(now, args.rollover.as_millis() as u64));
+                }
+                c.refresh(now);
+                // One that stopped without any adapter knowing it.
+                if settled && c.carried_count() > 0 {
+                    closed.extend(c.settle_carried());
+                }
+            }
+            last_beat = Instant::now();
+            dirty |= metering;
+        }
+        dirty |= !closed.is_empty();
+        for interval in closed {
+            ledger.append(interval)?;
+        }
+        if ledger.retry_in().is_some_and(|d| d.is_zero()) {
+            ledger.flush();
+        }
+        if dirty && store.last.elapsed() >= checkpoint_after {
+            store.write(&collectors, &ledger);
+            dirty = false;
         }
     }
     // Close what is open at one instant and leave the next run what it
     // needs to meter the time until it starts (see `checkpoint`). The
     // checkpoint is written only after every interval is in the ledger.
     let now = mvmeter_agent::now_ms();
-    let mut cp = Checkpoint {
-        written_ms: now,
-        ..Default::default()
-    };
-    // Carried sandboxes of runtimes not enabled this run stay carried.
-    cp.open.append(&mut resumed.open);
-    for (rt, collector) in collectors.iter_mut() {
-        let (closed, carry) = collector.shutdown(now);
-        for interval in &closed {
+    let mut carry = Vec::new();
+    for collector in collectors.values_mut() {
+        let (closed, open) = collector.shutdown(now);
+        for interval in closed {
             ledger.append(interval)?;
         }
-        cp.open.extend(carry);
-        cp.seq.insert(rt.to_string(), collector.seq());
+        carry.extend(open);
     }
-    for (rt, seq) in resumed.seq {
-        cp.seq.entry(rt).or_insert(seq);
-    }
-    if let Some(path) = &checkpoint_path {
-        match checkpoint::write(path, &cp) {
-            Ok(()) if !cp.open.is_empty() => eprintln!(
-                "mvmeter-agent: {} open sandboxes saved to {}",
-                cp.open.len(),
-                path.display()
-            ),
-            Ok(()) => {}
-            Err(e) => eprintln!(
-                "mvmeter-agent: cannot write checkpoint {}: {e}; the next run will start them as partial",
-                path.display()
-            ),
-        }
-    }
+    ledger.flush();
+    let lost = store.finish(carry, &collectors, &ledger);
     match stopped {
         Some(rt) => bail!("the {rt} adapter stopped"),
+        None if lost > 0 => {
+            bail!("{lost} intervals are only in this log; `mvmeter import` reads those lines")
+        }
         None => Ok(()),
     }
+}
+
+/// The checkpoint on disk, if there is to be one.
+struct CheckpointFile {
+    path: Option<PathBuf>,
+    /// What the last run left for runtimes not enabled in this one.
+    others: Checkpoint,
+    last: Instant,
+    failing: bool,
+}
+
+impl CheckpointFile {
+    fn build(
+        &self,
+        open: impl Iterator<Item = checkpoint::Carried>,
+        collectors: &HashMap<&'static str, Collector>,
+        ledger: &Writer,
+    ) -> Checkpoint {
+        let mut seq = self.others.seq.clone();
+        seq.extend(collectors.iter().map(|(rt, c)| (rt.to_string(), c.seq())));
+        Checkpoint {
+            written_ms: mvmeter_agent::now_ms(),
+            seq,
+            open: self.others.open.iter().cloned().chain(open).collect(),
+            unwritten: ledger.waiting().cloned().collect(),
+        }
+    }
+
+    /// Save what is open now, for a next run after a crash.
+    fn write(&mut self, collectors: &HashMap<&'static str, Collector>, ledger: &Writer) {
+        self.last = Instant::now();
+        let Some(path) = &self.path else { return };
+        let cp = self.build(
+            collectors.values().flat_map(Collector::carry),
+            collectors,
+            ledger,
+        );
+        match checkpoint::write(path, &cp) {
+            Ok(()) => self.failing = false,
+            Err(e) if !self.failing => {
+                eprintln!(
+                    "mvmeter-agent: cannot write checkpoint {}: {e}; a crash now would lose \
+                     the open intervals",
+                    path.display()
+                );
+                self.failing = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Save the result of a graceful stop. Returns how many intervals ended
+    /// up in neither the ledger nor the checkpoint, only in the log.
+    fn finish(
+        &self,
+        carry: Vec<checkpoint::Carried>,
+        collectors: &HashMap<&'static str, Collector>,
+        ledger: &Writer,
+    ) -> usize {
+        let cp = self.build(carry.into_iter(), collectors, ledger);
+        if let Some(path) = &self.path {
+            match checkpoint::write(path, &cp) {
+                Ok(()) => {
+                    if !cp.open.is_empty() {
+                        eprintln!(
+                            "mvmeter-agent: {} open sandboxes saved to {}",
+                            cp.open.len(),
+                            path.display()
+                        );
+                    }
+                    return 0;
+                }
+                Err(e) => eprintln!(
+                    "mvmeter-agent: cannot write checkpoint {}: {e}; the next run will start \
+                     them as partial",
+                    path.display()
+                ),
+            }
+        }
+        cp.unwritten.iter().for_each(ledger::spill);
+        cp.unwritten.len()
+    }
+}
+
+/// `--retain`: delete old sandboxes from the ledger now and then, over a
+/// connection of its own and in small steps, so metering never waits long.
+fn spawn_pruner(ledger: PathBuf, keep: Duration) {
+    std::thread::spawn(move || loop {
+        let cutoff = mvmeter_agent::now_ms().saturating_sub(keep.as_millis() as u64);
+        let prune = || -> mvmeter_store::Result<usize> {
+            let mut db = mvmeter_store::SqliteLedger::open_existing(&ledger)?;
+            let mut total = 0;
+            loop {
+                let (sandboxes, rows) = db.prune(cutoff, 200)?;
+                total += rows;
+                if sandboxes == 0 {
+                    return Ok(total);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        match prune() {
+            Ok(0) => {}
+            Ok(n) => eprintln!("mvmeter-agent: --retain: deleted {n} old intervals"),
+            Err(e) => eprintln!("mvmeter-agent: --retain: {e}"),
+        }
+        std::thread::sleep(PRUNE_EVERY);
+    });
 }
 
 fn hostname() -> String {

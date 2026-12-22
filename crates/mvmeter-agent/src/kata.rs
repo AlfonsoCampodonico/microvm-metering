@@ -10,8 +10,9 @@
 //! Which pods are Kata, and who they belong to, comes from the Kubernetes
 //! API ([`crate::kube`], [`crate::pod`]). Pods under other runtimes (runc)
 //! are watched but never reported. A pod whose cgroup fills before its
-//! metadata arrives waits for it (up to [`WAIT_MS`]); its start time and
-//! zero CPU baseline are kept from the cgroup, so the wait costs nothing.
+//! metadata arrives waits for it, however long the API server is away; its
+//! start time and zero CPU baseline are kept from the cgroup, so the wait
+//! costs nothing.
 //!
 //! Layouts (the UID's dashes become underscores under systemd):
 //!
@@ -34,6 +35,7 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask, Watches};
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta},
     cgroup,
+    checkpoint::inode,
     kube::{Client, WatchEnd, WatchEvent},
     now_ms,
     pod::{PodInfo, PodPolicy},
@@ -43,9 +45,12 @@ use crate::{
 pub const DEFAULT_CGROUP_ROOTS: [&str; 2] =
     ["/sys/fs/cgroup/kubepods.slice", "/sys/fs/cgroup/kubepods"];
 
-/// How long a populated pod cgroup waits for its pod's metadata before it
-/// is dropped as unknown.
+/// How long a populated pod cgroup waits for its pod's metadata before the
+/// agent says so.
 pub const WAIT_MS: u64 = 60_000;
+
+/// How long a pod whose cgroup is already gone is kept waiting.
+pub const ORPHAN_MS: u64 = 3_600_000;
 
 /// The first of [`DEFAULT_CGROUP_ROOTS`] that exists.
 pub fn detect_cgroup_root() -> Option<PathBuf> {
@@ -79,6 +84,20 @@ fn is_qos_dir(name: &str) -> bool {
     )
 }
 
+fn child_dirs(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r?,
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// A change to the pods the watcher knows about.
 #[derive(Debug, Clone)]
 pub enum PodUpdate {
@@ -109,6 +128,8 @@ struct Waiting {
     partial: bool,
     missed: bool,
     stop_ms: Option<u64>,
+    /// Said on stderr that it is taking long.
+    warned: bool,
 }
 
 struct Watched {
@@ -120,6 +141,10 @@ struct Watched {
     /// A `Start` was reported and no `Stop` yet.
     started: bool,
     waiting: Option<Waiting>,
+    /// The current run of a pod that is not metered, in case it turns out
+    /// later that it should be (its RuntimeClass could not be read).
+    skipped: Option<Waiting>,
+    ino: Option<u64>,
     metered_usec: u64,
 }
 
@@ -205,13 +230,7 @@ impl KataWatcher {
             Err(e) => return Err(e),
         };
         self.parents.insert(wd, dir.to_path_buf());
-        let mut names: Vec<String> = fs::read_dir(dir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .filter_map(|e| e.file_name().to_str().map(String::from))
-            .collect();
-        names.sort();
-        for name in names {
+        for name in child_dirs(dir)? {
             self.child_created(dir, &name, initial)?;
         }
         Ok(())
@@ -246,11 +265,13 @@ impl KataWatcher {
             wd.clone(),
             Watched {
                 uid,
+                ino: inode(&path),
                 path,
                 running: false,
                 fresh: !initial,
                 started: false,
                 waiting: None,
+                skipped: None,
                 metered_usec: 0,
             },
         );
@@ -313,11 +334,13 @@ impl KataWatcher {
         match (w.running, populated) {
             (false, true) => {
                 w.running = true;
+                w.skipped = None;
                 w.waiting = Some(Waiting {
                     start_ms: now,
                     partial: initial,
                     missed: false,
                     stop_ms: None,
+                    warned: false,
                 });
                 self.resolve(&mut w);
             }
@@ -327,7 +350,7 @@ impl KataWatcher {
                 if w.started {
                     self.push(&w, LifecycleKind::Stop, now, false, false);
                     w.started = false;
-                } else if let Some(wait) = &mut w.waiting {
+                } else if let Some(wait) = w.waiting.as_mut().or(w.skipped.as_mut()) {
                     wait.stop_ms = Some(now);
                 }
             }
@@ -341,6 +364,7 @@ impl KataWatcher {
                             partial: false,
                             missed: true,
                             stop_ms: Some(now),
+                            warned: false,
                         });
                         self.resolve(&mut w);
                     }
@@ -363,6 +387,7 @@ impl KataWatcher {
         };
         let wait = w.waiting.take().expect("checked");
         if !info.metered {
+            w.skipped = Some(wait);
             return true;
         }
         self.push(
@@ -402,33 +427,87 @@ impl KataWatcher {
         self.orphans = orphans;
     }
 
-    /// Drop starts that waited too long for metadata.
+    /// Say which pods have waited long for metadata, and give up on those
+    /// that are long gone.
     fn expire(&mut self, now: u64) {
-        let late = |w: &Watched| {
-            w.waiting
-                .as_ref()
-                .is_some_and(|x| now.saturating_sub(x.start_ms) > WAIT_MS)
-        };
-        for w in self.pods.values_mut().filter(|w| late(w)) {
-            eprintln!(
-                "mvmeter-agent: kata: no pod metadata for {} after {}s; not metering it",
-                w.uid,
-                WAIT_MS / 1000
-            );
-            w.waiting = None;
+        let all = self.pods.values_mut().chain(&mut self.orphans);
+        for w in all {
+            let Some(wait) = &mut w.waiting else { continue };
+            if !wait.warned && now.saturating_sub(wait.start_ms) > WAIT_MS {
+                wait.warned = true;
+                eprintln!(
+                    "mvmeter-agent: kata: no pod metadata for {} after {}s; still waiting \
+                     (static pods never get any and are not metered)",
+                    w.uid,
+                    WAIT_MS / 1000
+                );
+            }
         }
-        self.orphans.retain(|w| !late(w));
+        self.orphans.retain(|w| {
+            let gone = w.waiting.as_ref().and_then(|x| x.stop_ms);
+            gone.is_some_and(|at| now.saturating_sub(at) <= ORPHAN_MS)
+        });
     }
 
-    fn waiting(&self) -> bool {
-        !self.orphans.is_empty() || self.pods.values().any(|w| w.waiting.is_some())
+    /// When [`KataWatcher::expire`] has something to do next.
+    fn wake_in(&self) -> Option<Duration> {
+        let mut waits = self
+            .pods
+            .values()
+            .chain(&self.orphans)
+            .filter_map(|w| w.waiting.as_ref());
+        if waits.any(|x| !x.warned) {
+            Some(Duration::from_secs(1))
+        } else if !self.orphans.is_empty() {
+            Some(Duration::from_secs(60))
+        } else {
+            None
+        }
+    }
+
+    /// The kernel dropped events (its queue was full): compare everything
+    /// with what is there now.
+    fn rescan(&mut self) -> io::Result<()> {
+        eprintln!("mvmeter-agent: kata: inotify queue overflowed; rescanning");
+        self.parents.retain(|_, p| p.is_dir());
+        let gone: Vec<PathBuf> = self
+            .pods
+            .values()
+            .filter(|w| inode(&w.path).is_none() || inode(&w.path) != w.ino)
+            .map(|w| w.path.clone())
+            .collect();
+        for path in gone {
+            self.untrack(&path);
+        }
+        let known: Vec<WatchDescriptor> = self.pods.keys().cloned().collect();
+        for wd in known {
+            self.refresh(&wd, false);
+        }
+        let parents: Vec<PathBuf> = self.parents.values().cloned().collect();
+        for dir in parents {
+            for name in child_dirs(&dir)? {
+                self.child_created(&dir, &name, false)?;
+            }
+        }
+        Ok(())
     }
 
     fn apply(&mut self, input: Input) -> io::Result<()> {
         match input {
             Input::Failed(e) => return Err(e),
             Input::Pod(PodUpdate::Upsert(info)) => {
-                self.infos.insert(info.uid.clone(), *info);
+                let mut info = *info;
+                // A pod's runtime never changes; a later failure to look it
+                // up does not take it back.
+                info.metered |= self.infos.get(&info.uid).is_some_and(|i| i.metered);
+                if info.metered {
+                    for w in self.pods.values_mut().filter(|w| w.uid == info.uid) {
+                        if let Some(run) = w.skipped.take() {
+                            w.waiting = Some(run);
+                        }
+                    }
+                }
+                self.infos.insert(info.uid.clone(), info);
                 self.resolve_all();
             }
             Input::Pod(PodUpdate::Deleted(uid)) => {
@@ -439,6 +518,10 @@ impl KataWatcher {
             }
             Input::Fs(batch) => {
                 for (wd, mask, name) in batch {
+                    if mask.contains(EventMask::Q_OVERFLOW) {
+                        self.rescan()?;
+                        continue;
+                    }
                     if let Some(parent) = self.parents.get(&wd).cloned() {
                         let Some(name) = name else { continue };
                         if !mask.contains(EventMask::ISDIR) {
@@ -477,8 +560,8 @@ impl RuntimeAdapter for KataWatcher {
 
     fn next_event(&mut self) -> io::Result<Option<LifecycleEvent>> {
         while self.pending.is_empty() {
-            let input = if self.waiting() {
-                match self.rx.recv_timeout(Duration::from_secs(1)) {
+            let input = if let Some(wait) = self.wake_in() {
+                match self.rx.recv_timeout(wait) {
                     Ok(i) => Some(i),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -592,5 +675,56 @@ mod tests {
         assert_eq!(pod_uid("burstable"), None);
         assert_eq!(pod_uid("cri-containerd-abc.scope"), None);
         assert_eq!(pod_uid("podnotauid"), None);
+    }
+
+    #[test]
+    fn a_pod_waits_for_metadata_as_long_as_it_takes() {
+        let uid = "0f3c5a52-1c7e-4d0e-9a8e-3f1b2c4d5e6f";
+        let root = tempfile::tempdir().unwrap();
+        let mut w = KataWatcher::new(root.path(), vec![]).unwrap();
+        let dir = root.path().join(format!("pod{uid}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cpu.stat"), "usage_usec 5\n").unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        w.rescan().unwrap();
+        assert_eq!(w.wake_in(), Some(Duration::from_secs(1)));
+        w.expire(now_ms() + 10 * WAIT_MS);
+        assert_eq!(w.wake_in(), None, "warned once, no need to wake");
+
+        // First classified as not Kata, then its RuntimeClass was readable.
+        let info = |metered| PodInfo {
+            uid: uid.into(),
+            metered,
+            meta: SandboxMeta::default(),
+        };
+        let up = |i| Input::Pod(PodUpdate::Upsert(Box::new(i)));
+        w.apply(up(info(false))).unwrap();
+        assert!(w.pending.is_empty());
+        w.apply(up(info(true))).unwrap();
+        let start = w.pending.pop_front().unwrap();
+        assert_eq!(start.kind, LifecycleKind::Start);
+        assert!(start.meta.unwrap().cgroup_fresh);
+        // And it stays metered when a later lookup fails.
+        w.apply(up(info(false))).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        w.rescan().unwrap();
+        assert_eq!(w.pending.pop_front().unwrap().kind, LifecycleKind::Stop);
+    }
+
+    #[test]
+    fn a_pod_gone_before_its_metadata_is_kept_for_an_hour() {
+        let uid = "0f3c5a52-1c7e-4d0e-9a8e-3f1b2c4d5e6f";
+        let root = tempfile::tempdir().unwrap();
+        let mut w = KataWatcher::new(root.path(), vec![]).unwrap();
+        let dir = root.path().join(format!("pod{uid}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
+        w.rescan().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        w.rescan().unwrap();
+        w.expire(now_ms() + ORPHAN_MS / 2);
+        assert_eq!(w.orphans.len(), 1);
+        w.expire(now_ms() + ORPHAN_MS + 1_000);
+        assert!(w.orphans.is_empty());
     }
 }

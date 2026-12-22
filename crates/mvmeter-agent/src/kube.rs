@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context};
@@ -23,6 +23,14 @@ use serde::Deserialize;
 use crate::pod::Pod;
 
 pub const SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// Waits between tries when reading a RuntimeClass fails.
+const HANDLER_RETRIES: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 /// Seconds the API server keeps one watch open before ending it cleanly.
 const WATCH_SECS: u64 = 290;
@@ -106,8 +114,9 @@ pub enum WatchEnd {
 pub struct Client {
     cfg: KubeConfig,
     agent: ureq::Agent,
-    /// RuntimeClass name to handler; `None` if it could not be read.
-    handlers: RefCell<HashMap<String, Option<String>>>,
+    /// RuntimeClass name to handler. A handler can't change, so it is kept;
+    /// `None` (not found, or not readable) only until the given time.
+    handlers: RefCell<HashMap<String, Result<String, Instant>>>,
 }
 
 impl Client {
@@ -228,41 +237,51 @@ impl Client {
     }
 
     /// The handler of RuntimeClass `name`, cached. `None` if it does not
-    /// exist or the agent may not read it.
+    /// exist, the agent may not read it, or the API server keeps failing;
+    /// that is asked again after a while.
     pub fn handler_of(&self, name: &str) -> Option<String> {
-        if let Some(h) = self.handlers.borrow().get(name) {
-            return h.clone();
+        match self.handlers.borrow().get(name) {
+            Some(Ok(h)) => return Some(h.clone()),
+            Some(Err(until)) if Instant::now() < *until => return None,
+            _ => {}
         }
+        let mut delays = HANDLER_RETRIES.iter();
+        let found = loop {
+            let (why, transient) = match self.fetch_handler(name) {
+                Ok(h) => break Ok(h),
+                Err(e) => e,
+            };
+            let delay = delays.next().filter(|_| transient);
+            eprintln!("mvmeter-agent: RuntimeClass {name}: {why}");
+            match delay {
+                Some(d) => std::thread::sleep(*d),
+                None if transient => break Err(Instant::now() + Duration::from_secs(10)),
+                None => break Err(Instant::now() + Duration::from_secs(60)),
+            }
+        };
+        let handler = found.clone().ok();
+        self.handlers.borrow_mut().insert(name.to_string(), found);
+        handler
+    }
+
+    /// One lookup; the error says why, and whether trying again can help.
+    fn fetch_handler(&self, name: &str) -> Result<String, (String, bool)> {
         #[derive(Deserialize)]
         struct RuntimeClass {
             handler: String,
         }
-        let h = match self.get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{name}")) {
-            Ok(resp) if resp.status().as_u16() == 200 => {
-                serde_json::from_reader::<_, RuntimeClass>(BufReader::new(
-                    resp.into_body().into_reader(),
-                ))
-                .ok()
-                .map(|rc| rc.handler)
-            }
-            Ok(resp) => {
-                let s = resp.status().as_u16();
-                eprintln!(
-                    "mvmeter-agent: RuntimeClass {name}: HTTP {s}{}",
-                    status_hint(s)
-                );
-                None
-            }
-            Err(e) => {
-                // Transient: do not cache, try again next time.
-                eprintln!("mvmeter-agent: RuntimeClass {name}: {e:#}");
-                return None;
-            }
-        };
-        self.handlers
-            .borrow_mut()
-            .insert(name.to_string(), h.clone());
-        h
+        let resp = self
+            .get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{name}"))
+            .map_err(|e| (format!("{e:#}"), true))?;
+        let s = resp.status().as_u16();
+        if s != 200 {
+            let transient = s == 429 || s >= 500;
+            return Err((format!("HTTP {s}{}", status_hint(s)), transient));
+        }
+        let body = BufReader::new(resp.into_body().into_reader());
+        serde_json::from_reader::<_, RuntimeClass>(body)
+            .map(|rc| rc.handler)
+            .map_err(|e| (e.to_string(), true))
     }
 }
 

@@ -36,6 +36,7 @@ fn iv(id: &str, node: &str, tenant: Option<&str>, start_ms: u64, end_ms: u64) ->
             ..Default::default()
         },
         flags: vec![],
+        run_start_ms: None,
     }
 }
 
@@ -370,4 +371,51 @@ fn a_simulated_month_reconciles_within_five_percent() {
         .collect();
     assert!(by_owner["acme"] > 0.0 && by_owner["(idle capacity)"] > 0.0);
     assert!((report.totals.total - report.capacity()).abs() < 1e-6);
+}
+
+#[test]
+fn a_clock_step_is_not_a_reboot() {
+    let mut fleet = FleetStore::in_memory().unwrap();
+    let info = |boot_ms| mvmeter_fleet::NodeInfo {
+        node: "n".into(),
+        ledger_id: "l".into(),
+        vcpus: 4,
+        mem_bytes: 1 << 30,
+        boot_ms,
+        instance_id: Some("i-1".into()),
+        max_seq: 0,
+    };
+    fleet.observe_node(&info(1_000), 10_000).unwrap();
+    // The clock is stepped by a few seconds either way.
+    fleet.observe_node(&info(4_000), 20_000).unwrap();
+    fleet.observe_node(&info(500), 30_000).unwrap();
+    let boots = fleet.nodes_in(0, 100_000).unwrap();
+    assert_eq!(boots.len(), 1);
+    assert_eq!(boots[0].up_ms_in(0, 100_000), 29_000);
+    // A real reboot begins after the last answer.
+    fleet.observe_node(&info(40_000), 50_000).unwrap();
+    let boots = fleet.nodes_in(0, 100_000).unwrap();
+    assert_eq!(boots.len(), 2);
+    let up: u64 = boots.iter().map(|b| b.up_ms_in(0, 100_000)).sum();
+    assert_eq!(up, 39_000);
+}
+
+#[test]
+fn overlapping_boots_already_stored_count_once() {
+    let fleet = FleetStore::in_memory().unwrap();
+    fleet
+        .ledger()
+        .connection()
+        .execute_batch(
+            "INSERT INTO fleet_nodes VALUES ('n', 1000, 4, 1, NULL, 1000, 10000);
+             INSERT INTO fleet_nodes VALUES ('n', 4000, 8, 2, 'i', 10000, 20000);",
+        )
+        .unwrap();
+    let boots = fleet.nodes_in(0, 100_000).unwrap();
+    assert_eq!(boots.len(), 1);
+    assert_eq!(boots[0].up_ms_in(0, 100_000), 19_000);
+    assert_eq!(
+        (boots[0].vcpus, boots[0].instance_id.as_deref()),
+        (8, Some("i"))
+    );
 }

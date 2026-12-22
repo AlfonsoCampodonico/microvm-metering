@@ -133,6 +133,12 @@ fn data(i: &UsageInterval, c: &CostRecord, currency: &str) -> Value {
     } else {
         0.0
     };
+    // The memory of a snapshotted sandbox is on disk, not allocated.
+    let mem_alloc = if i.state == mvmeter_core::SandboxState::Snapshotted {
+        0.0
+    } else {
+        r.mem_alloc_bytes as f64 / GIB * secs
+    };
     let cpu_used = r.cpu_usage_usec as f64 / 1e6;
     d.insert(
         "usage".into(),
@@ -141,7 +147,7 @@ fn data(i: &UsageInterval, c: &CostRecord, currency: &str) -> Value {
             "cpu_allocated_seconds": cpu_alloc,
             "cpu_used_seconds": cpu_used,
             "cpu_idle_seconds": (cpu_alloc - cpu_used).max(0.0),
-            "memory_allocated_gib_seconds": r.mem_alloc_bytes as f64 / GIB * secs,
+            "memory_allocated_gib_seconds": mem_alloc,
             "net_egress_bytes": r.net_tx_bytes,
             "active_ratio": i.active_ratio(),
         }),
@@ -236,6 +242,7 @@ mod tests {
                 ..Default::default()
             },
             flags: vec![],
+            run_start_ms: None,
         }
     }
 
@@ -281,6 +288,16 @@ mod tests {
         assert_eq!(d["usage"]["net_egress_bytes"], 42);
         assert_eq!(d["cost"]["currency"], "USD");
         assert!((d["cost"]["total"].as_f64().unwrap() - c.total()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn snapshotted_sandboxes_allocate_no_memory() {
+        let mut i = interval(None);
+        i.state = SandboxState::Snapshotted;
+        let c = PriceModel::default().price(&i, true);
+        let d = data(&i, &c, "USD");
+        assert_eq!(d["usage"]["memory_allocated_gib_seconds"], 0.0);
+        assert_eq!(d["usage"]["cpu_allocated_seconds"], 0.0);
     }
 
     #[test]

@@ -8,22 +8,42 @@ use mvmeter_core::UsageInterval;
 
 use crate::Result;
 
-/// Parse a JSON-lines ledger, skipping (and reporting) lines that do not
-/// parse.
-pub fn parse_jsonl(reader: impl BufRead) -> Result<Vec<UsageInterval>> {
+/// Bad lines reported one by one; past that only their number is.
+const REPORTED: usize = 10;
+
+/// Parse a JSON-lines ledger. Lines that do not parse are skipped and
+/// reported; returns the intervals and how many lines were skipped.
+pub fn parse_jsonl(mut reader: impl BufRead) -> Result<(Vec<UsageInterval>, usize)> {
     let mut out = Vec::new();
-    for (n, line) in reader.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let (mut n, mut skipped) = (0, 0);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        n += 1;
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_str(&line) {
+        match serde_json::from_slice(&line) {
             Ok(i) => out.push(i),
-            Err(e) => eprintln!("mvmeter: skipping line {}: {e}", n + 1),
+            Err(e) => {
+                skipped += 1;
+                if skipped <= REPORTED {
+                    eprintln!("mvmeter: skipping line {n}: {e}");
+                }
+            }
         }
     }
-    Ok(out)
+    if skipped > REPORTED {
+        eprintln!("mvmeter: skipped {skipped} lines that did not parse");
+    }
+    Ok((out, skipped))
 }
+
+/// How much of the file one poll reads, unless a single line is longer.
+const CHUNK: u64 = 8 << 20;
 
 /// Follows a JSON-lines ledger by byte offset, like `tail -f`.
 ///
@@ -67,25 +87,32 @@ impl JsonlTail {
             self.reset(None);
             return Ok(None);
         }
-        f.seek(SeekFrom::Start(self.offset))?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        let complete = match buf.iter().rposition(|&b| b == b'\n') {
-            Some(p) => p + 1,
-            None => 0,
-        };
         let mut out = Vec::new();
-        for line in buf[..complete].split_inclusive(|&b| b == b'\n') {
-            self.line_no += 1;
-            if line.iter().all(u8::is_ascii_whitespace) {
+        let mut want = CHUNK;
+        // Until something parsed, or no whole line is left.
+        while out.is_empty() {
+            f.seek(SeekFrom::Start(self.offset))?;
+            let mut buf = Vec::new();
+            let got = (&mut f).take(want).read_to_end(&mut buf)? as u64;
+            let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
+                if got < want {
+                    break;
+                }
+                want *= 2;
                 continue;
+            };
+            for line in buf[..=end].split_inclusive(|&b| b == b'\n') {
+                self.line_no += 1;
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                match serde_json::from_slice(line) {
+                    Ok(i) => out.push(i),
+                    Err(e) => eprintln!("mvmeter: skipping line {}: {e}", self.line_no),
+                }
             }
-            match serde_json::from_slice(line) {
-                Ok(i) => out.push(i),
-                Err(e) => eprintln!("mvmeter: skipping line {}: {e}", self.line_no),
-            }
+            self.offset += end as u64 + 1;
         }
-        self.offset += complete as u64;
         Ok(Some(out))
     }
 

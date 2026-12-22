@@ -3,6 +3,7 @@
 mod checkpoint;
 mod fleet;
 mod http;
+mod state;
 mod tls;
 
 use std::{
@@ -18,7 +19,7 @@ use clap::{
 };
 use mvmeter_core::{
     whatif::{self, Policy},
-    CostRecord, PriceModel, Rollup, TokenCost, TokenUsage, UsageInterval,
+    CostRecord, FirstRun, PriceModel, Rollup, SandboxState, TokenCost, TokenUsage, UsageInterval,
 };
 use mvmeter_export::{aggregate, cloudevents, genai, otlp, prometheus, Accumulator, Dimension};
 use mvmeter_store::{Follower, Format as LedgerFormat, SqliteLedger};
@@ -124,6 +125,14 @@ enum Cmd {
         /// JSON-lines file to read. `-` reads stdin.
         from: PathBuf,
     },
+    /// Delete old intervals from the SQLite ledger. Only sandboxes whose
+    /// intervals all ended before the cutoff are deleted, so prices of the
+    /// rest don't change. Make sure they were exported or pulled first.
+    Prune {
+        /// Age to keep, e.g. 90d.
+        #[arg(long, value_name = "WINDOW")]
+        older_than: String,
+    },
     /// Serve Prometheus metrics over HTTP. Each scrape reads only the
     /// intervals added since the last one.
     Serve {
@@ -154,10 +163,21 @@ enum Cmd {
         /// Read from the DMI asset tag on AWS Nitro when not given.
         #[arg(long, env = "MVMETER_INSTANCE_ID")]
         instance_id: Option<String>,
-        /// Don't serve /v1/node and /v1/intervals (the fleet aggregator's
-        /// pull API). They are on by default for SQLite ledgers.
+        /// Serve /v1/node and /v1/intervals, the fleet aggregator's pull
+        /// API (SQLite ledgers only). They return every interval with its
+        /// tenant and session, so they are on by default only when --listen
+        /// is a loopback address or --tls-client-ca is set.
+        #[arg(long, conflicts_with = "no_fleet_api")]
+        fleet_api: bool,
+        /// Never serve the pull API.
         #[arg(long)]
         no_fleet_api: bool,
+        /// Keep the running totals in this file, so a restart continues from
+        /// them instead of recounting the ledger. Needed for counters to
+        /// survive a restart when old intervals are pruned. SQLite ledgers
+        /// only.
+        #[arg(long, env = "MVMETER_STATE", value_name = "FILE")]
+        state: Option<PathBuf>,
         /// With --spans: count a trace's model calls once its root span
         /// arrives, or once no span of it has arrived for this long, e.g.
         /// 2m. The root span often carries the session id.
@@ -300,9 +320,10 @@ fn main() -> anyhow::Result<()> {
     let window_ms = cli.since.as_deref().map(parse_window_ms).transpose()?;
     let load = || -> anyhow::Result<(Vec<UsageInterval>, Vec<CostRecord>)> {
         let cutoff = window_ms.map_or(0, |w| now_ms().saturating_sub(w));
-        let intervals = mvmeter_store::read(&cli.ledger, cutoff)
+        let (intervals, first) = mvmeter_store::read_priced(&cli.ledger, cutoff)
             .with_context(|| format!("reading ledger {}", cli.ledger.display()))?;
-        let costs = model.price_all(&intervals);
+        let costs = model.price_with(&intervals, &first);
+        warn_unknown_alloc(&intervals);
         Ok((intervals, costs))
     };
 
@@ -322,6 +343,9 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::Import { from } = &cli.cmd {
         return import(&cli.ledger, from);
     }
+    if let Cmd::Prune { older_than } = &cli.cmd {
+        return prune(&cli.ledger, parse_window_ms(older_than)?);
+    }
     if let Cmd::Serve {
         listen,
         dims,
@@ -331,7 +355,9 @@ fn main() -> anyhow::Result<()> {
         require_post_quantum,
         node,
         instance_id,
+        fleet_api,
         no_fleet_api,
+        state: state_file,
         trace_idle,
     } = &cli.cmd
     {
@@ -352,15 +378,42 @@ fn main() -> anyhow::Result<()> {
         };
         let follower = Follower::open(&cli.ledger)
             .with_context(|| format!("opening ledger {}", cli.ledger.display()))?;
-        // `http::serve` takes an `Fn` and handles one scrape at a time, so
-        // the borrow never overlaps.
-        let state = RefCell::new((follower, Accumulator::new(&model, &dims.dims.0)));
+        let sqlite = LedgerFormat::detect(&cli.ledger) == LedgerFormat::Sqlite;
+        let mut acc = Accumulator::new(&model, &dims.dims.0);
+        if cli.spans.is_empty() {
+            acc = acc.without_tokens();
+        }
+        let mut totals = Totals {
+            follower,
+            acc,
+            file: None,
+        };
+        if let Some(path) = state_file {
+            if !sqlite {
+                bail!("--state needs a SQLite ledger (*.db)");
+            }
+            let mut f = state::StateFile::new(path, &model, &dims.dims.0);
+            f.load(&mut totals.follower, &mut totals.acc)?;
+            totals.file = Some(f);
+        }
+        // Routes run one at a time, so the borrow never overlaps.
+        let totals = RefCell::new(totals);
         if cli.spans.iter().any(|p| p.as_os_str() == "-") {
             bail!("serve follows span files; stdin can't be followed");
         }
         let idle = std::time::Duration::from_millis(parse_window_ms(trace_idle)?);
         let spans = RefCell::new(genai::Follower::new(&cli.spans, keys.clone(), idle));
-        let api = if !no_fleet_api && LedgerFormat::detect(&cli.ledger) == LedgerFormat::Sqlite {
+        if *fleet_api && !sqlite {
+            bail!("--fleet-api needs a SQLite ledger (*.db)");
+        }
+        let private = tls_client_ca.is_some() || is_loopback(listen);
+        if sqlite && !private && !fleet_api && !no_fleet_api {
+            eprintln!(
+                "mvmeter: not serving /v1/node and /v1/intervals on {listen}; \
+                 pass --fleet-api, or --tls-client-ca, for the fleet aggregator"
+            );
+        }
+        let api = if sqlite && !no_fleet_api && (*fleet_api || private) {
             Some(fleet::NodeApi::open(
                 &cli.ledger,
                 node.clone().unwrap_or_else(hostname),
@@ -370,25 +423,13 @@ fn main() -> anyhow::Result<()> {
             None
         };
         let metrics = || -> anyhow::Result<String> {
-            let mut guard = state.borrow_mut();
-            let (follower, acc) = &mut *guard;
-            let batch = match follower_poll(follower)? {
-                Some(b) => b,
-                None => {
-                    eprintln!("mvmeter: ledger was replaced; recounting from the top");
-                    acc.reset();
-                    follower_poll(follower)?.unwrap_or_default()
-                }
-            };
-            acc.add(&batch);
+            let mut t = totals.borrow_mut();
+            t.catch_up()?;
             if !cli.spans.is_empty() {
-                let calls = spans
-                    .borrow_mut()
-                    .poll(std::time::Instant::now())
-                    .context("reading span files")?;
-                acc.add_tokens(&calls);
+                let calls = spans.borrow_mut().poll(std::time::Instant::now());
+                t.acc.add_tokens(&calls);
             }
-            Ok(prometheus::render(acc.snapshot()))
+            Ok(prometheus::render(t.acc.snapshot()))
         };
         return http::serve_routes(listen, tls, |path, query| match path {
             "/metrics" => Some(metrics().map(|body| http::Reply {
@@ -453,7 +494,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     match &cli.cmd {
-        Cmd::Serve { .. } | Cmd::Import { .. } | Cmd::Fleet(_) | Cmd::Tokens { .. } => {
+        Cmd::Serve { .. }
+        | Cmd::Import { .. }
+        | Cmd::Prune { .. }
+        | Cmd::Fleet(_)
+        | Cmd::Tokens { .. } => {
             unreachable!()
         }
         Cmd::Export {
@@ -812,8 +857,8 @@ fn export_events_since_checkpoint(
         subject: &subject,
     };
     // Price as a full read would: minimum_secs goes to each sandbox's first
-    // interval in the whole ledger, which may have been sent long ago.
-    let mut firsts: HashMap<String, Option<String>> = HashMap::new();
+    // stretch in the whole ledger, which may have been sent long ago.
+    let mut firsts: HashMap<String, Option<FirstRun>> = HashMap::new();
     let limit = u32::try_from(args.batch_size).unwrap_or(u32::MAX);
     let mut sent = 0;
     loop {
@@ -823,15 +868,11 @@ fn export_events_since_checkpoint(
         }
         let mut events = Vec::with_capacity(page.intervals.len());
         for i in page.intervals.iter().filter(|i| i.end_ms >= cutoff_ms) {
-            let first = match firsts.get(&i.sandbox_id) {
-                Some(f) => f.clone(),
-                None => {
-                    let f = db.first_interval_id(&i.sandbox_id)?;
-                    firsts.insert(i.sandbox_id.clone(), f.clone());
-                    f
-                }
-            };
-            let cost = model.price(i, first.as_deref() == Some(i.interval_id.as_str()));
+            if !firsts.contains_key(&i.sandbox_id) {
+                firsts.insert(i.sandbox_id.clone(), db.first_run(&i.sandbox_id)?);
+            }
+            let first = firsts[&i.sandbox_id].as_ref();
+            let cost = model.price(i, first.is_some_and(|f| f.covers(i)));
             events.push(cloudevents::event(i, &cost, &opts));
         }
         if !events.is_empty() && !deliver(&target, &events, sent, sent + events.len())? {
@@ -1116,8 +1157,89 @@ fn load_model(path: &PathBuf) -> anyhow::Result<PriceModel> {
     Ok(model)
 }
 
-fn follower_poll(f: &mut Follower) -> anyhow::Result<Option<Vec<UsageInterval>>> {
-    f.poll().context("reading new ledger intervals")
+/// What `serve` keeps between scrapes.
+struct Totals<'a> {
+    follower: Follower,
+    acc: Accumulator<'a>,
+    file: Option<state::StateFile>,
+}
+
+impl Totals<'_> {
+    /// Add every interval written since the last call.
+    fn catch_up(&mut self) -> anyhow::Result<()> {
+        loop {
+            match self
+                .follower
+                .poll()
+                .context("reading new ledger intervals")?
+            {
+                Some(batch) if batch.is_empty() => break,
+                Some(batch) => self.acc.add(&batch),
+                None => {
+                    eprintln!("mvmeter: ledger was replaced; recounting from the top");
+                    self.acc.reset();
+                }
+            }
+        }
+        if let Some(f) = &mut self.file {
+            f.save_if_due(&self.follower, &self.acc);
+        }
+        Ok(())
+    }
+}
+
+/// Whether every address `listen` stands for is only reachable locally.
+fn is_loopback(listen: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    listen
+        .to_socket_addrs()
+        .is_ok_and(|a| a.map(|a| a.ip()).all(|ip| ip.is_loopback()))
+}
+
+/// An interval without an allocation costs $0, which looks like free usage.
+fn warn_unknown_alloc(intervals: &[UsageInterval]) {
+    let mut sandboxes = BTreeSet::new();
+    let mut n = 0;
+    for i in intervals {
+        let r = &i.resources;
+        let unknown = match i.state {
+            SandboxState::Running => r.vcpu_alloc == 0 || r.mem_alloc_bytes == 0,
+            SandboxState::Paused => r.mem_alloc_bytes == 0,
+            SandboxState::Snapshotted => false,
+        };
+        if unknown {
+            n += 1;
+            sandboxes.insert(i.sandbox_id.as_str());
+        }
+    }
+    if n > 0 {
+        eprintln!(
+            "mvmeter: {n} intervals of {} sandboxes have no vCPU or memory size, so that part \
+             of their cost is $0; see \"alloc_unknown\" in docs/architecture.md",
+            sandboxes.len()
+        );
+    }
+}
+
+fn prune(ledger: &Path, keep_ms: u64) -> anyhow::Result<()> {
+    if LedgerFormat::detect(ledger) != LedgerFormat::Sqlite {
+        bail!("prune needs a SQLite ledger (*.db)");
+    }
+    let mut db = SqliteLedger::open_existing(ledger)
+        .with_context(|| format!("opening ledger {}", ledger.display()))?;
+    let cutoff = now_ms().saturating_sub(keep_ms);
+    let (mut sandboxes, mut rows) = (0, 0);
+    loop {
+        // Small transactions, so the agent can write in between.
+        let (s, r) = db.prune(cutoff, 500)?;
+        if s == 0 {
+            break;
+        }
+        sandboxes += s;
+        rows += r;
+    }
+    eprintln!("mvmeter: deleted {rows} intervals of {sandboxes} sandboxes");
+    Ok(())
 }
 
 fn import(ledger: &Path, from: &Path) -> anyhow::Result<()> {
@@ -1127,7 +1249,7 @@ fn import(ledger: &Path, from: &Path) -> anyhow::Result<()> {
             ledger.display()
         );
     }
-    let intervals = if from.as_os_str() == "-" {
+    let (intervals, skipped) = if from.as_os_str() == "-" {
         mvmeter_store::parse_jsonl(std::io::stdin().lock())?
     } else {
         let f = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
@@ -1142,6 +1264,9 @@ fn import(ledger: &Path, from: &Path) -> anyhow::Result<()> {
         ledger.display(),
         intervals.len() - added
     );
+    if skipped > 0 {
+        bail!("{skipped} lines of {} were not imported", from.display());
+    }
     Ok(())
 }
 

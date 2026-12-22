@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use mvmeter_core::Identity;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -48,18 +49,22 @@ impl Sidecar {
         self.tap.iter().chain(&self.taps).cloned().collect()
     }
 
-    /// Load the sidecar for `sandbox_id`, or an empty one if there is none.
-    pub fn load(dir: Option<&Path>, sandbox_id: &str) -> Self {
-        let Some(dir) = dir else {
-            return Self::default();
-        };
-        let path = dir.join(format!("{sandbox_id}.json"));
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                eprintln!("mvmeter-agent: ignoring malformed {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+    pub fn identity(&self) -> Identity {
+        Identity {
+            tenant: self.tenant.clone(),
+            session: self.session.clone(),
+            task: self.task.clone(),
+            labels: self.labels.clone(),
         }
+    }
+
+    /// Read the sidecar for `sandbox_id`; `None` if there is none or it
+    /// does not parse (which is reported).
+    pub fn read(dir: Option<&Path>, sandbox_id: &str) -> Option<Self> {
+        let path = dir?.join(format!("{sandbox_id}.json"));
+        let bytes = fs::read(&path).ok()?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| eprintln!("mvmeter-agent: ignoring malformed {}: {e}", path.display()))
+            .ok()
     }
 }

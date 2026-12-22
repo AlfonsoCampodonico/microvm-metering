@@ -33,9 +33,13 @@ pub struct Resources {
     pub vcpu_alloc: u32,
     pub cpu_usage_usec: u64,
     pub mem_alloc_bytes: u64,
+    #[serde(default)]
     pub mem_peak_bytes: u64,
+    #[serde(default)]
     pub disk_bytes: u64,
+    #[serde(default)]
     pub net_tx_bytes: u64,
+    #[serde(default)]
     pub net_rx_bytes: u64,
 
     /// `cpu.stat` `user_usec` delta.
@@ -126,12 +130,26 @@ pub struct UsageInterval {
     /// before its final counters could be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+    /// Set when this interval continues an earlier one in the same state
+    /// with nothing in between: the agent restarted, or it closed a long
+    /// interval to write it down. It is when that stretch began, so pricing
+    /// can round and apply minimums to the stretch as if it had never been
+    /// split. Absent on an interval that begins at a real transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_start_ms: Option<u64>,
 }
 
 impl UsageInterval {
     /// Wall-clock length of the interval in seconds.
     pub fn duration_secs(&self) -> f64 {
         self.end_ms.saturating_sub(self.start_ms) as f64 / 1000.0
+    }
+
+    /// When the unbroken stretch in this state that the interval belongs to
+    /// began: its own start, unless it continues an earlier interval.
+    pub fn run_start(&self) -> u64 {
+        self.run_start_ms
+            .map_or(self.start_ms, |r| r.min(self.start_ms))
     }
 
     /// CPU used divided by CPU allocated over the interval, in `[0, 1]`.
@@ -167,6 +185,7 @@ mod tests {
                 ..Default::default()
             },
             flags: vec![],
+            run_start_ms: None,
         }
     }
 

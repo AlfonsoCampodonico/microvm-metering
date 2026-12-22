@@ -118,7 +118,23 @@ impl FleetStore {
     }
 
     /// Record that `info.node` answered at `now_ms`.
+    ///
+    /// A node's boot time is its clock minus its uptime, so it moves when the
+    /// clock is stepped. A boot that "began" while the node was already
+    /// answering is the one already on record, not a second one.
     pub fn observe_node(&mut self, info: &NodeInfo, now_ms: u64) -> Result<()> {
+        let known: Option<i64> = self
+            .ledger
+            .connection()
+            .query_row(
+                "SELECT boot_ms FROM fleet_nodes
+                 WHERE node = ?1 AND boot_ms <> ?2 AND last_seen_ms > ?2
+                   AND (instance_id IS NULL OR ?3 IS NULL OR instance_id = ?3)
+                 ORDER BY last_seen_ms DESC LIMIT 1",
+                params![info.node, ms(info.boot_ms), info.instance_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         self.ledger.connection().execute(
             "INSERT INTO fleet_nodes
              (node, boot_ms, vcpus, mem_bytes, instance_id, first_seen_ms, last_seen_ms)
@@ -130,7 +146,7 @@ impl FleetStore {
                  last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
             params![
                 info.node,
-                ms(info.boot_ms),
+                known.unwrap_or(ms(info.boot_ms)),
                 info.vcpus,
                 ms(info.mem_bytes),
                 info.instance_id,
@@ -158,7 +174,31 @@ impl FleetStore {
                 last_seen_ms: r.get::<_, i64>(6)? as u64,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let mut out: Vec<NodeBoot> = vec![];
+        for b in rows {
+            let b = b?;
+            // Rows from before clock steps were recognized: count the
+            // overlap once.
+            match out.last_mut() {
+                Some(p)
+                    if p.node == b.node
+                        && b.boot_ms < p.last_seen_ms
+                        && (p.instance_id == b.instance_id
+                            || p.instance_id.is_none()
+                            || b.instance_id.is_none()) =>
+                {
+                    p.first_seen_ms = p.first_seen_ms.min(b.first_seen_ms);
+                    if b.last_seen_ms > p.last_seen_ms {
+                        p.last_seen_ms = b.last_seen_ms;
+                        p.vcpus = b.vcpus;
+                        p.mem_bytes = b.mem_bytes;
+                    }
+                    p.instance_id = p.instance_id.take().or(b.instance_id);
+                }
+                _ => out.push(b),
+            }
+        }
+        Ok(out)
     }
 
     /// Intervals overlapping `[from_ms, to_ms)`.

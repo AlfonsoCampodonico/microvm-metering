@@ -101,6 +101,7 @@ fn schema_lists_every_interval_field() {
         )
         .unwrap(),
         flags: vec!["partial_start".into()],
+        run_start_ms: Some(1),
     };
     i.resources.idle = Some(IdleStretches {
         starts_idle: true,
