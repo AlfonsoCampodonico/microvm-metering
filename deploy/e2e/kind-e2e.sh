@@ -178,7 +178,7 @@ kubectl -n e2e-pods wait pod/kata-pod pod/runc-pod --for=jsonpath='{.status.phas
 KATA_UID=$(kubectl -n e2e-pods get pod kata-pod -o jsonpath='{.metadata.uid}')
 kubectl -n e2e-pods delete pod kata-pod runc-pod --wait
 wait_for 60 "kata-pod ($KATA_UID) in the ledger" in_ledger "^$KATA_UID +running +kata-session"
-wait_for 30 "kata-pod in /metrics" has_metric 'mvmeter_sandbox_seconds_total\{[^}]*sandbox="'"$KATA_UID"'"[^}]*tenant="kata-e2e"'
+wait_for 30 "kata-pod in /metrics" has_metric 'mvmeter_sandbox_seconds_total\{[^}]*tenant="kata-e2e"[^}]*sandbox="'"$KATA_UID"'"'
 metrics | grep '^mvmeter_cost_total{' | grep 'tenant="kata-e2e"' | grep -q 'component="overhead"' \
   || fail "no overhead cost for the kata pod"
 if metrics | grep -q 'tenant="runc-e2e"'; then fail "the runc pod was metered"; fi
