@@ -5,7 +5,7 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-22
 
 ### Fixed
 
@@ -177,6 +177,7 @@ RuntimeClass.
   model tokens and ledger health.
 - kind end-to-end script `deploy/e2e/kind-e2e.sh`.
 
+[0.3.1]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.3.1
 [0.3.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.3.0
 [0.2.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.2.0
 [0.1.1]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.1.1

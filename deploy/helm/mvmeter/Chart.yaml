@@ -2,8 +2,8 @@ apiVersion: v2
 name: mvmeter
 description: Per-node microVM usage metering (mvmeter-agent) with a Prometheus /metrics endpoint
 type: application
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.3.1
+appVersion: "0.3.1"
 home: https://github.com/AlfonsoCampodonico/microvm-metering
 sources:
   - https://github.com/AlfonsoCampodonico/microvm-metering
