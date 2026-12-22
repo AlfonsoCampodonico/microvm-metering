@@ -79,6 +79,10 @@ still open.
    - Exit: one session spanning pause, snapshot and restore shows as one
      continuous cost line.
 
+Outside the milestones: a read-only cost page for the operator in
+`mvmeter serve` ([ui.md](ui.md)). A view for tenants would need logins and
+per-tenant access, and is not planned yet.
+
 ## Open questions
 
 - [ ] Identity on raw Firecracker: sidecar file (today), MMDS, or an

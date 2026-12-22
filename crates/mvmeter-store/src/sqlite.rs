@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use mvmeter_core::{FirstRun, UsageInterval};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -207,6 +210,38 @@ impl SqliteLedger {
         let body: Option<String> = stmt.query_row([sandbox_id], |r| r.get(0)).optional()?;
         body.map(|b| Ok(FirstRun::new(&serde_json::from_str(&b)?)))
             .transpose()
+    }
+
+    /// See [`crate::each_sandbox`]. Everything is read from one snapshot of
+    /// the ledger, whatever the agent appends meanwhile.
+    pub fn each_sandbox(
+        &self,
+        cutoff_ms: u64,
+        mut f: impl FnMut(&[UsageInterval], &HashMap<String, FirstRun>),
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let ids: Vec<String> = tx
+            .prepare_cached("SELECT DISTINCT sandbox_id FROM intervals WHERE end_ms >= ?1")?
+            .query_map([to_i64(cutoff_ms)], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT body FROM intervals WHERE sandbox_id = ?1 AND end_ms >= ?2
+             ORDER BY start_ms, seq",
+        )?;
+        for id in &ids {
+            let group: Vec<UsageInterval> = stmt
+                .query_map(params![id, to_i64(cutoff_ms)], |r| r.get::<_, String>(0))?
+                .map(|b| Ok(serde_json::from_str(&b?)?))
+                .collect::<Result<_>>()?;
+            let first = if cutoff_ms == 0 {
+                FirstRun::index(&group)
+            } else {
+                let first = self.first_run(id)?;
+                first.map(|f| (id.clone(), f)).into_iter().collect()
+            };
+            f(&group, &first);
+        }
+        Ok(())
     }
 
     /// A sandbox's intervals that started at or after `from_ms`.

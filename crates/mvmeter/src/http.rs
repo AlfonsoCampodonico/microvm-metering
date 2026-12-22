@@ -14,20 +14,47 @@ use std::{
 
 use anyhow::{bail, Context};
 
-/// A response body and its content type.
+/// A response.
 pub struct Reply {
+    pub status: &'static str,
     pub content_type: &'static str,
+    /// Extra header lines, each ending in `\r\n`.
+    pub headers: &'static str,
     pub body: String,
 }
 
 impl Reply {
-    pub fn json(body: String) -> Self {
+    pub fn new(status: &'static str, content_type: &'static str, body: String) -> Self {
         Reply {
-            content_type: "application/json",
+            status,
+            content_type,
+            headers: "",
             body,
         }
     }
+
+    pub fn json(body: String) -> Self {
+        Reply::new("200 OK", "application/json", body)
+    }
+
+    /// A `/metrics` response.
+    pub fn metrics(body: String) -> Self {
+        Reply::new("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+    }
 }
+
+/// What the routes get to see of a request.
+#[derive(Debug, Default, PartialEq)]
+pub struct Request {
+    pub path: String,
+    /// The raw query string.
+    pub query: String,
+    pub host: Option<String>,
+}
+
+/// Answers a request on its connection's own thread, so it may take its time
+/// without holding up a scrape. `None` passes the request on.
+pub type Direct = Arc<dyn Fn(&Request) -> Option<Reply> + Send + Sync>;
 
 /// Serve `GET /metrics` on `listen` forever, calling `render` per scrape.
 /// With `tls`, every connection is HTTPS.
@@ -37,13 +64,8 @@ pub fn serve(
     tls: Option<crate::tls::Reloader>,
     render: impl Fn() -> anyhow::Result<String>,
 ) -> anyhow::Result<()> {
-    serve_routes(listen, tls, |path, _query| {
-        (path == "/metrics").then(|| {
-            render().map(|body| Reply {
-                content_type: "text/plain; version=0.0.4; charset=utf-8",
-                body,
-            })
-        })
+    serve_routes(listen, tls, None, |path, _query| {
+        (path == "/metrics").then(|| render().map(Reply::metrics))
     })
 }
 
@@ -66,7 +88,8 @@ struct Job {
     answer: mpsc::Sender<Answer>,
 }
 
-/// Serve GET requests on `listen` forever. `route` gets the path and the
+/// Serve GET requests on `listen` forever. `direct` is asked first, on the
+/// connection's thread; the rest goes to `route`. `route` gets the path and the
 /// raw query string and returns `None` for a 404. `/healthz` is built in.
 ///
 /// `route` runs on the calling thread, one request at a time. Connections
@@ -74,13 +97,38 @@ struct Job {
 /// nobody else, and `/healthz` answers while a scrape is being rendered.
 pub fn serve_routes(
     listen: &str,
-    mut tls: Option<crate::tls::Reloader>,
+    tls: Option<crate::tls::Reloader>,
+    direct: Option<Direct>,
     route: impl Fn(&str, &str) -> Answer,
+) -> anyhow::Result<()> {
+    let (jobs, inbox) = mpsc::channel::<Job>();
+    accept(listen, tls, direct, Some(jobs))?;
+    for job in inbox {
+        // The client may be gone by now.
+        let _ = job.answer.send(route(&job.path, &job.query));
+    }
+    Ok(())
+}
+
+/// Serve only `direct` (and `/healthz`) on `listen`, in the background.
+pub fn serve_direct(
+    listen: &str,
+    tls: Option<crate::tls::Reloader>,
+    direct: Direct,
+) -> anyhow::Result<()> {
+    accept(listen, tls, Some(direct), None)
+}
+
+/// Bind `listen` and handle its connections in the background.
+fn accept(
+    listen: &str,
+    mut tls: Option<crate::tls::Reloader>,
+    direct: Option<Direct>,
+    jobs: Option<mpsc::Sender<Job>>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("binding {listen}"))?;
     let scheme = if tls.is_some() { "https" } else { "http" };
     eprintln!("mvmeter: serving on {scheme}://{listen}");
-    let (jobs, inbox) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         let open = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
@@ -93,16 +141,19 @@ pub fn serve_routes(
                 continue;
             }
             let config = tls.as_mut().map(|r| r.config());
-            let jobs = jobs.clone();
+            let (direct, jobs) = (direct.clone(), jobs.clone());
             let slot = Slot::take(&open);
             let spawned = std::thread::Builder::new().spawn(move || {
                 let _slot = slot;
                 let stream = Timed::new(stream);
                 let result = match config {
-                    None => handle(stream, &jobs),
+                    None => handle(stream, direct.as_ref(), jobs.as_ref()),
                     Some(c) => rustls::ServerConnection::new(c)
                         .map_err(Into::into)
-                        .and_then(|conn| handle(rustls::StreamOwned::new(conn, stream), &jobs)),
+                        .and_then(|conn| {
+                            let stream = rustls::StreamOwned::new(conn, stream);
+                            handle(stream, direct.as_ref(), jobs.as_ref())
+                        }),
                 };
                 if let Err(e) = result {
                     // Handshake failures, scanners, timeouts: log and move on.
@@ -114,10 +165,6 @@ pub fn serve_routes(
             }
         }
     });
-    for job in inbox {
-        // The client may be gone by now.
-        let _ = job.answer.send(route(&job.path, &job.query));
-    }
     Ok(())
 }
 
@@ -184,54 +231,83 @@ impl Write for Timed {
     }
 }
 
-fn handle<S: Read + Write>(mut stream: S, jobs: &mpsc::Sender<Job>) -> anyhow::Result<()> {
-    let Some(target) = read_request_target(&mut stream)? else {
+fn handle<S: Read + Write>(
+    mut stream: S,
+    direct: Option<&Direct>,
+    jobs: Option<&mpsc::Sender<Job>>,
+) -> anyhow::Result<()> {
+    let Some(request) = read_request(&mut stream)? else {
         return Ok(()); // a TCP health check
     };
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let (status, ctype, body) = if path == "/healthz" {
-        ("200 OK", "text/plain", "ok\n".into())
-    } else {
-        let (answer, wait) = mpsc::channel();
-        jobs.send(Job {
-            path: path.to_string(),
-            query: query.to_string(),
-            answer,
-        })
-        .context("server is stopping")?;
-        match wait.recv().context("server is stopping")? {
-            Some(Ok(r)) => ("200 OK", r.content_type, r.body),
-            Some(Err(e)) => {
-                eprintln!("mvmeter: {path} failed: {e:#}");
-                (
-                    "500 Internal Server Error",
-                    "text/plain",
-                    format!("{e:#}\n"),
-                )
-            }
-            None => ("404 Not Found", "text/plain", "not found\n".into()),
-        }
-    };
+    let r = respond(request, direct, jobs)?;
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        r.status,
+        r.content_type,
+        r.body.len(),
+        r.headers,
     )?;
-    stream.write_all(body.as_bytes())?;
+    stream.write_all(r.body.as_bytes())?;
     stream.flush()?;
     Ok(())
 }
 
-/// Read the request line and headers; return the request target (path and
-/// query string), or `None` if the peer closed without asking anything.
-fn read_request_target(stream: &mut impl Read) -> anyhow::Result<Option<String>> {
+fn respond(
+    request: Request,
+    direct: Option<&Direct>,
+    jobs: Option<&mpsc::Sender<Job>>,
+) -> anyhow::Result<Reply> {
+    if request.path == "/healthz" {
+        return Ok(Reply::new("200 OK", "text/plain", "ok\n".into()));
+    }
+    if let Some(reply) = direct.and_then(|d| d(&request)) {
+        return Ok(reply);
+    }
+    let Request { path, query, .. } = request;
+    let answer = match jobs {
+        None => None,
+        Some(jobs) => {
+            let (answer, wait) = mpsc::channel();
+            jobs.send(Job {
+                path: path.clone(),
+                query,
+                answer,
+            })
+            .context("server is stopping")?;
+            wait.recv().context("server is stopping")?
+        }
+    };
+    Ok(match answer {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
+            eprintln!("mvmeter: {path} failed: {e:#}");
+            Reply::new(
+                "500 Internal Server Error",
+                "text/plain",
+                format!("{e:#}\n"),
+            )
+        }
+        None => Reply::new("404 Not Found", "text/plain", "not found\n".into()),
+    })
+}
+
+/// Read the request line and headers. `None` if the peer closed without
+/// asking anything.
+fn read_request(stream: &mut impl Read) -> anyhow::Result<Option<Request>> {
     let mut reader = BufReader::new(stream.take(MAX_REQUEST));
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
     }
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    // Drain headers so the client sees a clean close.
+    let target = line.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut request = Request {
+        path: path.to_string(),
+        query: query.to_string(),
+        host: None,
+    };
+    // Read all headers so the client sees a clean close.
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 {
@@ -243,8 +319,13 @@ fn read_request_target(stream: &mut impl Read) -> anyhow::Result<Option<String>>
         if h == "\r\n" || h == "\n" {
             break;
         }
+        if let Some((name, value)) = h.split_once(':') {
+            if name.eq_ignore_ascii_case("host") {
+                request.host = Some(value.trim().to_string());
+            }
+        }
     }
-    Ok(Some(path))
+    Ok(Some(request))
 }
 
 /// Parse `a=1&b=2` (no percent-decoding; our parameters are numbers).
@@ -483,14 +564,18 @@ mod tests {
 
     #[test]
     fn oversized_headers_are_refused() {
-        let ok = b"GET /x?y HTTP/1.1\r\nA: b\r\n\r\n";
+        let ok = b"GET /x?y HTTP/1.1\r\nhost: h:1\r\n\r\n";
         assert_eq!(
-            read_request_target(&mut &ok[..]).unwrap().as_deref(),
-            Some("/x?y")
+            read_request(&mut &ok[..]).unwrap(),
+            Some(Request {
+                path: "/x".into(),
+                query: "y".into(),
+                host: Some("h:1".into()),
+            })
         );
-        assert_eq!(read_request_target(&mut &b""[..]).unwrap(), None);
+        assert_eq!(read_request(&mut &b""[..]).unwrap(), None);
         let big = format!("GET / HTTP/1.1\r\n{}", "A: b\r\n".repeat(10_000));
-        assert!(read_request_target(&mut big.as_bytes()).is_err());
+        assert!(read_request(&mut big.as_bytes()).is_err());
     }
 
     #[test]

@@ -23,7 +23,7 @@ mvmeter export --format prometheus > /var/lib/node_exporter/mvmeter.prom.$$ \
 ```
 
 `serve` answers `GET /metrics` and `GET /healthz`, over plain HTTP by
-default. For HTTPS, and optionally mutual TLS:
+default. On a loopback address it also serves a [cost page](ui.md) at `/`. For HTTPS, and optionally mutual TLS:
 
 ```bash
 mvmeter serve --listen 0.0.0.0:9464 \

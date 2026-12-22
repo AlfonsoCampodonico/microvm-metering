@@ -33,4 +33,10 @@ Metrics: {{ ternary "https" "http" .Values.exporter.tls.enabled }}://<node>:{{ .
 {{- else }}
   kubectl -n {{ .Release.Namespace }} get --raw "/api/v1/namespaces/{{ .Release.Namespace }}/pods/$(kubectl -n {{ .Release.Namespace }} get pod -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=agent -o jsonpath='{.items[0].metadata.name}'):{{ .Values.exporter.port }}/proxy/metrics"
 {{- end }}
+{{- if .Values.exporter.ui.enabled }}
+
+Cost page (one node's usage): pick the pod on that node, then open http://127.0.0.1:{{ .Values.exporter.ui.port }}
+  kubectl -n {{ .Release.Namespace }} get pod -o wide -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=agent
+  kubectl -n {{ .Release.Namespace }} port-forward pod/<pod> {{ .Values.exporter.ui.port }}
+{{- end }}
 {{- end }}

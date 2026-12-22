@@ -105,6 +105,13 @@ exporter:
   # requireClientCert. Off: the exporter runs with --no-fleet-api.
   fleetApi:
     enabled: false
+  # Cost page for the operator (docs/ui.md). It shows every tenant and has no
+  # login, so it listens on 127.0.0.1 only: open it with kubectl port-forward.
+  # With hostNetwork that is the node's loopback, which other processes and
+  # hostNetwork pods on the node can reach too.
+  ui:
+    enabled: false
+    port: 9465
   # Extra `mvmeter serve` flags, e.g. --spans=/var/lib/mvmeter/spans.jsonl
   # (token metrics, docs/tokens.md) or --require-post-quantum.
   extraArgs: []

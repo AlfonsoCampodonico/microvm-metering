@@ -5,6 +5,22 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
+## [Unreleased]
+
+### Added
+
+- Cost page: `mvmeter serve` on a loopback address answers `/` with a read-only
+  page for the operator: cost per tenant and session, idle compute, and what a
+  pause or snapshot timeout would have saved. `--ui-listen` puts it on an
+  address of its own, `--no-ui` turns it off. See docs/ui.md.
+- Chart: `exporter.ui` serves the page on the pod's `127.0.0.1`, for
+  `kubectl port-forward`. Off by default.
+
+### Fixed
+
+- A window too long to represent, such as `--since 99999999999999d`, is an
+  error instead of wrapping around.
+
 ## [0.2.0] - 2026-12-22
 
 ### Upgrade notes

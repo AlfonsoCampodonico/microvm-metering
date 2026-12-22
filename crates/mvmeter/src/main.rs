@@ -5,6 +5,7 @@ mod fleet;
 mod http;
 mod state;
 mod tls;
+mod ui;
 
 use std::{
     cell::RefCell,
@@ -134,7 +135,8 @@ enum Cmd {
         older_than: String,
     },
     /// Serve Prometheus metrics over HTTP. Each scrape reads only the
-    /// intervals added since the last one.
+    /// intervals added since the last one. On a loopback address, `/` is a
+    /// read-only page with cost per tenant and session; see docs/ui.md.
     Serve {
         #[arg(long, default_value = "127.0.0.1:9464")]
         listen: String,
@@ -172,6 +174,15 @@ enum Cmd {
         /// Never serve the pull API.
         #[arg(long)]
         no_fleet_api: bool,
+        /// Serve the cost page on this address, e.g. 127.0.0.1:9465. It
+        /// shows every tenant and has no login. Without this flag it is on
+        /// --listen, and only when that is a loopback address. A loopback
+        /// address of its own is plain HTTP; elsewhere the --tls flags apply.
+        #[arg(long, env = "MVMETER_UI_LISTEN", value_name = "ADDR")]
+        ui_listen: Option<String>,
+        /// Never serve the cost page.
+        #[arg(long, conflicts_with = "ui_listen")]
+        no_ui: bool,
         /// Keep the running totals in this file, so a restart continues from
         /// them instead of recounting the ledger. Needed for counters to
         /// survive a restart when old intervals are pruned. SQLite ledgers
@@ -357,6 +368,8 @@ fn main() -> anyhow::Result<()> {
         instance_id,
         fleet_api,
         no_fleet_api,
+        ui_listen,
+        no_ui,
         state: state_file,
         trace_idle,
     } = &cli.cmd
@@ -367,15 +380,17 @@ fn main() -> anyhow::Result<()> {
         if cli.ledger.as_os_str() == "-" {
             bail!("serve needs a ledger file to follow, not stdin");
         }
-        let tls = match (tls_cert, tls_key) {
-            (Some(cert), Some(key)) => Some(tls::Reloader::new(tls::TlsFiles {
+        let load_tls = || match (tls_cert, tls_key) {
+            (Some(cert), Some(key)) => tls::Reloader::new(tls::TlsFiles {
                 cert: cert.clone(),
                 key: key.clone(),
                 client_ca: tls_client_ca.clone(),
                 pq_only: *require_post_quantum,
-            })?),
-            _ => None,
+            })
+            .map(Some),
+            _ => Ok(None),
         };
+        let tls = load_tls()?;
         let follower = Follower::open(&cli.ledger)
             .with_context(|| format!("opening ledger {}", cli.ledger.display()))?;
         let sqlite = LedgerFormat::detect(&cli.ledger) == LedgerFormat::Sqlite;
@@ -431,11 +446,37 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(prometheus::render(t.acc.snapshot()))
         };
-        return http::serve_routes(listen, tls, |path, query| match path {
-            "/metrics" => Some(metrics().map(|body| http::Reply {
-                content_type: "text/plain; version=0.0.4; charset=utf-8",
-                body,
-            })),
+        let page = |addr: &str| {
+            ui::Ui {
+                ledger: cli.ledger.clone(),
+                model: model.clone(),
+                example_prices: cli.rates.is_none(),
+                has_spans: !cli.spans.is_empty(),
+                local_only: is_loopback(addr),
+            }
+            .into_direct()
+        };
+        let direct = match ui_listen {
+            Some(addr) => {
+                let local = is_loopback(addr);
+                if !local && tls_client_ca.is_none() {
+                    eprintln!(
+                        "mvmeter: the cost page on {addr} shows every tenant to anyone who can \
+                         reach it; --tls-client-ca or a loopback address limits that"
+                    );
+                }
+                if same_addr(addr, listen) {
+                    Some(page(addr))
+                } else {
+                    let tls = if local { None } else { load_tls()? };
+                    http::serve_direct(addr, tls, page(addr))?;
+                    None
+                }
+            }
+            None => (!no_ui && is_loopback(listen)).then(|| page(listen)),
+        };
+        return http::serve_routes(listen, tls, direct, |path, query| match path {
+            "/metrics" => Some(metrics().map(http::Reply::metrics)),
             _ => api.as_ref()?.route(path, query),
         });
     }
@@ -1196,18 +1237,28 @@ fn is_loopback(listen: &str) -> bool {
         .is_ok_and(|a| a.map(|a| a.ip()).all(|ip| ip.is_loopback()))
 }
 
+fn same_addr(a: &str, b: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let resolve = |s: &str| s.to_socket_addrs().map(|a| a.collect::<BTreeSet<_>>());
+    a == b || matches!((resolve(a), resolve(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether the interval's vCPU or memory size is missing where it is priced.
+fn alloc_unknown(i: &UsageInterval) -> bool {
+    let r = &i.resources;
+    match i.state {
+        SandboxState::Running => r.vcpu_alloc == 0 || r.mem_alloc_bytes == 0,
+        SandboxState::Paused => r.mem_alloc_bytes == 0,
+        SandboxState::Snapshotted => false,
+    }
+}
+
 /// An interval without an allocation costs $0, which looks like free usage.
 fn warn_unknown_alloc(intervals: &[UsageInterval]) {
     let mut sandboxes = BTreeSet::new();
     let mut n = 0;
     for i in intervals {
-        let r = &i.resources;
-        let unknown = match i.state {
-            SandboxState::Running => r.vcpu_alloc == 0 || r.mem_alloc_bytes == 0,
-            SandboxState::Paused => r.mem_alloc_bytes == 0,
-            SandboxState::Snapshotted => false,
-        };
-        if unknown {
+        if alloc_unknown(i) {
             n += 1;
             sandboxes.insert(i.sandbox_id.as_str());
         }
@@ -1280,7 +1331,8 @@ fn parse_window_ms(s: &str) -> anyhow::Result<u64> {
         "d" => 86_400_000,
         _ => bail!("bad window unit in {s:?}; use s, m, h or d"),
     };
-    Ok(n * mult)
+    n.checked_mul(mult)
+        .with_context(|| format!("window {s:?} is too long"))
 }
 
 /// Active ratio as a percentage, or `-` when allocation is unknown.

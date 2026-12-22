@@ -101,7 +101,7 @@ The fleet store is a normal SQLite ledger with two extra tables
 
 ```bash
 mvmeter --ledger /var/lib/mvmeter/fleet.db cost --by session --since 7d
-mvmeter --ledger /var/lib/mvmeter/fleet.db serve --listen :9465   # fleet-wide /metrics
+mvmeter --ledger /var/lib/mvmeter/fleet.db serve --listen 127.0.0.1:9465   # fleet-wide /metrics and cost page
 ```
 
 Sessions that span sandboxes on different nodes (pause, snapshot, restore

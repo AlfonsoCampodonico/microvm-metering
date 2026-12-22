@@ -148,6 +148,26 @@ pub fn read_priced(path: &Path, cutoff_ms: u64) -> Result<WithFirstRuns> {
     }
 }
 
+/// Call `f` once per sandbox that has intervals ending at or after
+/// `cutoff_ms`, with those intervals in time order and the sandbox's first
+/// stretch in the whole ledger. The same data as [`read_priced`], but from
+/// SQLite only one sandbox is in memory at a time. JSON lines are read whole.
+pub fn each_sandbox(
+    path: &Path,
+    cutoff_ms: u64,
+    mut f: impl FnMut(&[UsageInterval], &HashMap<String, FirstRun>),
+) -> Result<()> {
+    if Format::detect(path) == Format::Sqlite {
+        return SqliteLedger::open_existing(path)?.each_sandbox(cutoff_ms, f);
+    }
+    let (mut all, first) = read_priced(path, cutoff_ms)?;
+    all.sort_by(|a, b| (&a.sandbox_id, a.start_ms).cmp(&(&b.sandbox_id, b.start_ms)));
+    for group in all.chunk_by(|a, b| a.sandbox_id == b.sandbox_id) {
+        f(group, &first);
+    }
+    Ok(())
+}
+
 /// Rows a [`Follower`] returns per poll of a SQLite ledger.
 const FOLLOW_PAGE: u32 = 5_000;
 

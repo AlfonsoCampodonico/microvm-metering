@@ -90,6 +90,21 @@ Each node reports only its own ledger, so sum across instances in queries:
 sum by (tenant) (increase(mvmeter_cost_total[1d]))
 ```
 
+## Cost page
+
+`exporter.ui.enabled=true` turns on the operator's [cost page](ui.md). It lists
+every tenant and has no login, so it gets a port of its own on `127.0.0.1` and
+is not on the Service. Each pod shows its own node:
+
+```bash
+kubectl -n mvmeter get pod -o wide -l app.kubernetes.io/component=agent
+kubectl -n mvmeter port-forward pod/<pod> 9465   # then open http://127.0.0.1:9465
+```
+
+With `hostNetwork` (the default) `127.0.0.1` is the node's own loopback, so
+other processes and `hostNetwork` pods on that node can open the page too.
+`exporter.ui.port` changes the port if 9465 is taken on the node.
+
 ## TLS and the fleet aggregator
 
 The exporter starts with `--no-fleet-api` unless `exporter.fleetApi.enabled`

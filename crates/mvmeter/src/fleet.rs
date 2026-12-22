@@ -709,7 +709,7 @@ mod tests {
         let (a, db) = (addr.clone(), node_db.clone());
         std::thread::spawn(move || {
             let api = NodeApi::open(&db, "node-1".into(), Some("i-1".into())).unwrap();
-            http::serve_routes(&a, None, |p, q| api.route(p, q))
+            http::serve_routes(&a, None, None, |p, q| api.route(p, q))
         });
         std::thread::sleep(Duration::from_millis(150));
 

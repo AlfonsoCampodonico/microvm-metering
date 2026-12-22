@@ -205,6 +205,9 @@ spec:
             {{- if not .Values.exporter.fleetApi.enabled }}
             - --no-fleet-api
             {{- end }}
+            {{- if .Values.exporter.ui.enabled }}
+            - --ui-listen=127.0.0.1:{{ .Values.exporter.ui.port }}
+            {{- end }}
             {{- range .Values.exporter.extraArgs }}
             - {{ . | quote }}
             {{- end }}

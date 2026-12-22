@@ -21,6 +21,7 @@ VM-isolated workloads: agent sandboxes, CI builds, code-execution fleets.
 | Pricing | Price model: per-node rate cards, rounding, minimums, per-tenant adjustments; overhead and snapshot storage as their own cost components | [data model](docs/data-model.md#price-model) |
 | What-if | `idle --what-if pause=30s\|snapshot=5m`: one measured figure for sampled runs, a low/high range otherwise | [what-if](docs/what-if.md) |
 | Metrics | `mvmeter serve` (Prometheus, incremental) and `mvmeter export` (OTLP/HTTP), both over TLS with post-quantum key exchange, optional mTLS | [metrics](docs/metrics.md) |
+| Cost page | `mvmeter serve` on a loopback address has a read-only page for the operator at `/`: cost per tenant and session, idle compute, what-if | [ui](docs/ui.md) |
 | Billing export | CloudEvents (`export --format cloudevents`, `--events-endpoint`), `--events-checkpoint` sends only new intervals | [cloudevents](docs/cloudevents.md) |
 | Dashboards | Grafana board for cost, idle spend, usage, token spend and ledger lag | [dashboards](dashboards/README.md) |
 | Tokens | `--spans` reads OpenTelemetry GenAI spans (OTLP/JSON), prices tokens per model, and joins them to sessions: `cost --by session` shows sandbox and token cost side by side; `mvmeter tokens` by model; token metrics in `export`/`serve` and token CloudEvents. Spans come from a file for now | [tokens](docs/tokens.md), [example](docs/examples/agent-session/README.md) |
@@ -135,6 +136,16 @@ Prices come from a price model file: per-node rate cards, billing rounding
 and minimums, and per-tenant discounts. A bare rate card works too. See
 [docs/data-model.md](docs/data-model.md#price-model) and
 [examples/price-model.json](examples/price-model.json).
+
+To look at it in a browser, run `serve` and open <http://127.0.0.1:9464>:
+
+```bash
+mvmeter --rates prices.json serve
+```
+
+The page is for you, the operator: it shows every tenant and has no login, so
+it is only served on a loopback address unless you say otherwise
+([docs/ui.md](docs/ui.md)).
 
 To get the numbers into your monitoring stack:
 
