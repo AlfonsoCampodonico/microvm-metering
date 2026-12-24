@@ -79,6 +79,8 @@ struct Open {
     last: Sample,
     /// When `last` was taken.
     seen_ms: u64,
+    /// Memory peak at `seen_ms`.
+    seen_peak: u64,
     /// See [`UsageInterval::run_start_ms`].
     run_start_ms: Option<u64>,
     cgroup: PathBuf,
@@ -619,6 +621,7 @@ impl Collector {
                 base: Sample::default(),
                 last: Sample::default(),
                 seen_ms: at_ms,
+                seen_peak: 0,
                 run_start_ms,
                 cgroup: cgroup.to_path_buf(),
                 cgroup_ino: None,
@@ -784,6 +787,9 @@ impl Collector {
                 let o = self.open.get_mut(&id).expect("listed");
                 o.last = s;
                 o.seen_ms = now_ms.max(o.start_ms);
+                if let Some(p) = o.mem_peak.as_mut().and_then(|r| r.read().ok()) {
+                    o.seen_peak = p;
+                }
             }
         }
     }
@@ -799,6 +805,7 @@ impl Collector {
                 seen: Some(Seen {
                     at_ms: o.seen_ms,
                     counters: o.last.to_counters(),
+                    mem_peak_bytes: o.seen_peak,
                 }),
                 ..self.carried_entry(id, o, o.start_ms, &o.base, o.run_start_ms)
             })
@@ -1179,6 +1186,7 @@ impl Collector {
                 base: sample,
                 last: sample,
                 seen_ms: ev.at_ms,
+                seen_peak: 0,
                 run_start_ms: None,
                 cgroup: ev.cgroup_path.clone(),
                 cgroup_ino: checkpoint::inode(&ev.cgroup_path),

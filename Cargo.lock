@@ -562,6 +562,7 @@ dependencies = [
  "inotify",
  "libc",
  "mvmeter-core",
+ "mvmeter-fleet",
  "mvmeter-store",
  "rcgen",
  "rustls",

@@ -70,6 +70,10 @@ impl Counters {
 pub struct Seen {
     pub at_ms: u64,
     pub counters: Counters,
+    /// Memory peak of the open interval so far (or lifetime, see
+    /// `mem_peak_lifetime`), for those who read the checkpoint meanwhile.
+    #[serde(default)]
+    pub mem_peak_bytes: u64,
 }
 
 /// One sandbox that was open when the agent stopped.

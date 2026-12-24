@@ -41,7 +41,7 @@ With a SQLite ledger, `serve` answers two more paths next to `/metrics`:
 
 | Path | Returns |
 | --- | --- |
-| `/v1/node` | `node`, `ledger_id`, `max_seq`, host `vcpus`, `mem_bytes`, `boot_ms`, and `instance_id` if known |
+| `/v1/node` | `node`, `ledger_id`, `max_seq`, host `vcpus`, `mem_bytes`, `boot_ms`, `instance_id` if known, and `open`: the intervals still open, as if they ended now |
 | `/v1/intervals?after=<seq>&limit=<n>` | Up to `n` intervals (default 5,000, max 50,000) after `seq`, with `next` (the cursor for the next page) and `max` |
 
 ```bash
@@ -60,6 +60,8 @@ mvmeter --ledger /var/lib/mvmeter/intervals.db serve \
 - `instance_id` is read from `/sys/devices/virtual/dmi/id/board_asset_tag`
   on AWS Nitro instances. Elsewhere, pass `--instance-id` (or
   `MVMETER_INSTANCE_ID`). It is only used to match bill lines.
+- What is still open comes from the agent's checkpoint, `<ledger>.open.json`.
+  If the agent runs with another `--checkpoint`, pass the same to `serve`.
 - The intervals carry tenant, session and task IDs. Serve them over mutual
   TLS (`--tls-client-ca`) and give the aggregator a client certificate. The
   API is on by default only then, or when `--listen` is a loopback address.
@@ -96,8 +98,8 @@ time it answered. A node is counted as up from `boot_ms` to its last answer,
 so an aggregator restart or a few failed pulls don't lose uptime; a node
 that dies for good loses at most one pull period.
 
-The fleet store is a normal SQLite ledger with two extra tables
-(`fleet_cursors`, `fleet_nodes`), so every other command works on it:
+The fleet store is a normal SQLite ledger with three extra tables
+(`fleet_cursors`, `fleet_nodes`, `fleet_open`), so every other command works on it:
 
 ```bash
 mvmeter --ledger /var/lib/mvmeter/fleet.db cost --by session --since 7d
@@ -164,9 +166,16 @@ intervals but never answered `/v1/node` are listed, since their idle
 capacity is unknown.
 
 A sandbox reaches the ledger when its interval closes: at a lifecycle event, or
-at the agent's `--rollover` (1 hour by default). In a window that ends now, what
-is still running can be missing for up to that long and counts as idle capacity
-meanwhile. End the window an hour or more ago for figures that no longer move.
+at the agent's `--rollover` (1 hour by default). What is still running is not in
+it yet, so with every pull a node also reports its open intervals, up to that
+moment. `fleet cost` adds them, for the time no closed interval covers, and the
+next pull replaces them. They are not in the fleet ledger: `cost`, `export` and
+`serve` on `fleet.db` count closed intervals only.
+
+Figures for the last hour still move a little, as open intervals close with their
+final counters. If a node cannot say what is open (`mvmeter` before 0.4, or an
+agent with `--checkpoint none`), `fleet cost` names it: up to an hour of what runs
+there then counts as idle capacity.
 
 Pools are spread fleet-wide over the window. Per-node spreading (a tenant
 pays only for idle capacity on nodes it ran on) is a possible next step.

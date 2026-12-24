@@ -17,6 +17,7 @@
 
 pub mod alloc;
 pub mod host;
+pub mod open;
 pub mod pull;
 pub mod reconcile;
 pub mod store;

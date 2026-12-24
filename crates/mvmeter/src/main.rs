@@ -171,6 +171,11 @@ enum Cmd {
         /// is a loopback address or --tls-client-ca is set.
         #[arg(long, conflicts_with = "no_fleet_api")]
         fleet_api: bool,
+        /// The agent's checkpoint, which has the intervals still open; the
+        /// pull API reports them too. Match the agent's --checkpoint: a
+        /// path, or "none". Default: <ledger>.open.json.
+        #[arg(long, value_name = "PATH")]
+        checkpoint: Option<PathBuf>,
         /// Never serve the pull API.
         #[arg(long)]
         no_fleet_api: bool,
@@ -368,6 +373,7 @@ fn main() -> anyhow::Result<()> {
         instance_id,
         fleet_api,
         no_fleet_api,
+        checkpoint,
         ui_listen,
         no_ui,
         state: state_file,
@@ -433,6 +439,11 @@ fn main() -> anyhow::Result<()> {
                 &cli.ledger,
                 node.clone().unwrap_or_else(hostname),
                 instance_id.clone(),
+                match checkpoint {
+                    Some(p) if p.as_os_str() == "none" => None,
+                    Some(p) => Some(p.clone()),
+                    None => Some(mvmeter_fleet::open::default_checkpoint(&cli.ledger)),
+                },
             )?)
         } else {
             None

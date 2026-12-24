@@ -1,5 +1,5 @@
 //! The fleet ledger: a normal SQLite interval ledger (so `mvmeter cost`,
-//! `idle`, `export` and `serve` all work on it) plus two tables of its own.
+//! `idle`, `export` and `serve` all work on it) plus tables of its own.
 //!
 //! - `fleet_cursors`: per source ledger ID, the last `seq` ingested. It is
 //!   written in the same transaction as the intervals, so a crash between
@@ -7,8 +7,10 @@
 //! - `fleet_nodes`: one row per node boot, with capacity and the last time
 //!   the node answered. A node's uptime is `boot_ms ..= last_seen_ms`; it
 //!   is what reconciliation prices against the bill.
+//! - `fleet_open`: per node, the intervals that were still open when it last
+//!   answered. Each answer replaces the one before.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use mvmeter_core::UsageInterval;
 use mvmeter_store::{
@@ -34,6 +36,10 @@ CREATE TABLE IF NOT EXISTS fleet_nodes (
     first_seen_ms INTEGER NOT NULL,
     last_seen_ms  INTEGER NOT NULL,
     PRIMARY KEY (node, boot_ms)
+);
+CREATE TABLE IF NOT EXISTS fleet_open (
+    node      TEXT PRIMARY KEY,
+    intervals TEXT NOT NULL
 );
 ";
 
@@ -154,6 +160,36 @@ impl FleetStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Replace what is open on `node`. `None`: the node cannot tell.
+    pub fn set_open(&mut self, node: &str, open: Option<&[UsageInterval]>) -> Result<()> {
+        let db = self.ledger.connection();
+        match open {
+            Some(o) => db.execute(
+                "INSERT INTO fleet_open (node, intervals) VALUES (?1, ?2)
+                 ON CONFLICT (node) DO UPDATE SET intervals = excluded.intervals",
+                params![node, serde_json::to_string(o)?],
+            )?,
+            None => db.execute("DELETE FROM fleet_open WHERE node = ?1", [node])?,
+        };
+        Ok(())
+    }
+
+    /// What each node last said was open, by node. Nodes that cannot tell
+    /// are missing.
+    pub fn open_by_node(&self) -> Result<BTreeMap<String, Vec<UsageInterval>>> {
+        let mut stmt = self
+            .ledger
+            .connection()
+            .prepare_cached("SELECT node, intervals FROM fleet_open")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (node, json) = row?;
+            out.insert(node, serde_json::from_str(&json)?);
+        }
+        Ok(out)
     }
 
     /// Node boots that were up at some point in `[from_ms, to_ms)`.

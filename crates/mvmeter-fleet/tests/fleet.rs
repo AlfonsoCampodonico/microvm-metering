@@ -300,6 +300,7 @@ fn a_simulated_month_reconciles_within_five_percent() {
             boot_ms: up,
             instance_id: Some(inst.into()),
             max_seq: 0,
+            open: None,
         };
         // Heartbeats at each pull while the node is up.
         let mut t = up.next_multiple_of(pull_every);
@@ -384,6 +385,7 @@ fn a_clock_step_is_not_a_reboot() {
         boot_ms,
         instance_id: Some("i-1".into()),
         max_seq: 0,
+        open: None,
     };
     fleet.observe_node(&info(1_000), 10_000).unwrap();
     // The clock is stepped by a few seconds either way.
@@ -418,4 +420,100 @@ fn overlapping_boots_already_stored_count_once() {
         (boots[0].vcpus, boots[0].instance_id.as_deref()),
         (8, Some("i"))
     );
+}
+
+/// A node whose sandbox has not closed its interval yet.
+struct Node {
+    db: LocalSource,
+    open: Option<Vec<UsageInterval>>,
+}
+
+impl mvmeter_fleet::Source for Node {
+    fn label(&self) -> String {
+        self.db.label()
+    }
+    fn node(&self) -> Result<mvmeter_fleet::NodeInfo, mvmeter_fleet::pull::BoxError> {
+        let mut info = self.db.node()?;
+        info.open = self.open.clone();
+        Ok(info)
+    }
+    fn page(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> Result<mvmeter_fleet::IntervalsPage, mvmeter_fleet::pull::BoxError> {
+        self.db.page(after, limit)
+    }
+}
+
+#[test]
+fn a_sandbox_still_running_is_not_idle_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.db");
+    let mut ledger = SqliteLedger::open(&path).unwrap();
+    let mut db = LocalSource::new(&path);
+    db.node = Some("node-1".into());
+    db.host = Some(host(2, 4)); // exactly one sandbox: $3 an hour
+    let mut fleet = FleetStore::in_memory().unwrap();
+
+    let vm = |id: &str, start_ms, end_ms| UsageInterval {
+        sandbox_id: "vm".into(),
+        ..iv(id, "node-1", Some("acme"), start_ms, end_ms)
+    };
+    // What acme pays and what is idle, over the first two hours.
+    let cost = |fleet: &FleetStore| {
+        let mut all = fleet.intervals_in(0, 2 * HOUR).unwrap();
+        let open = fleet.open_by_node().unwrap().into_values().flatten();
+        all.extend(mvmeter_fleet::open::not_closed(open.collect(), &all));
+        let nodes = fleet.nodes_in(0, 2 * HOUR).unwrap();
+        let cfg = AllocationConfig::default();
+        let r = allocate(&all, &nodes, &model(), &cfg, 0, 2 * HOUR);
+        let of = |o: &str| {
+            r.rows
+                .iter()
+                .find(|r| r.owner == o)
+                .map_or(0.0, |r| r.total)
+        };
+        (of("acme"), of("(idle capacity)"))
+    };
+    let near = |got: (f64, f64), want: (f64, f64)| {
+        assert!(
+            (got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6,
+            "{got:?}, not {want:?}"
+        );
+    };
+
+    // Half an hour in: nothing in the ledger, but the node is busy.
+    let mut node = Node {
+        db,
+        open: Some(vec![vm("open", 0, HOUR / 2)]),
+    };
+    pull_once(&mut fleet, &node, 100, 10, HOUR / 2).unwrap();
+    assert_eq!(fleet.ledger().len().unwrap(), 0, "the ledger stays exact");
+    near(cost(&fleet), (1.5, 0.0));
+
+    // It closed between the two reads of one pull: both have it, paid once.
+    ledger.append(&vm("closed", 0, HOUR)).unwrap();
+    node.open = Some(vec![vm("open", 0, HOUR)]);
+    pull_once(&mut fleet, &node, 100, 10, HOUR).unwrap();
+    near(cost(&fleet), (3.0, 0.0));
+
+    // The next interval goes on from there; an answer that still has the old
+    // start only adds what the ledger does not cover.
+    for start in [HOUR, 0] {
+        node.open = Some(vec![vm("open", start, HOUR * 3 / 2)]);
+        pull_once(&mut fleet, &node, 100, 10, HOUR * 3 / 2).unwrap();
+        near(cost(&fleet), (4.5, 0.0));
+    }
+
+    // It stopped: the time after that is idle.
+    ledger.append(&vm("last", HOUR, HOUR * 3 / 2)).unwrap();
+    node.open = Some(vec![]);
+    pull_once(&mut fleet, &node, 100, 10, 2 * HOUR).unwrap();
+    near(cost(&fleet), (4.5, 1.5));
+
+    // A node on an older version does not keep an answer it can't renew.
+    node.open = None;
+    pull_once(&mut fleet, &node, 100, 10, 2 * HOUR).unwrap();
+    assert!(fleet.open_by_node().unwrap().is_empty());
 }

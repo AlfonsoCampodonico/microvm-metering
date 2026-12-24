@@ -26,6 +26,10 @@ pub struct NodeInfo {
     pub instance_id: Option<String>,
     /// Highest `seq` in the ledger.
     pub max_seq: i64,
+    /// Intervals still open, as if they ended now (see [`crate::open`]).
+    /// Missing if the node cannot tell, or runs a version before 0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<Vec<UsageInterval>>,
 }
 
 /// One page of `/v1/intervals?after=<seq>&limit=<n>`.

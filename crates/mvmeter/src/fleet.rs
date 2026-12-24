@@ -8,10 +8,10 @@ use std::{
 
 use anyhow::{bail, Context};
 use clap::{Args, Subcommand};
-use mvmeter_core::PriceModel;
+use mvmeter_core::{PriceModel, UsageInterval};
 use mvmeter_fleet::{
     alloc::{allocate, AllocationConfig, FleetReport},
-    host,
+    host, open,
     pull::BoxError,
     pull_once,
     reconcile::{reconcile, Bill, Reconciliation},
@@ -29,16 +29,24 @@ pub struct NodeApi {
     ledger: RefCell<LedgerFile>,
     node: String,
     instance_id: Option<String>,
+    /// The agent's checkpoint, with what is not in the ledger yet.
+    checkpoint: Option<PathBuf>,
 }
 
 impl NodeApi {
-    pub fn open(ledger: &Path, node: String, instance_id: Option<String>) -> anyhow::Result<Self> {
+    pub fn open(
+        ledger: &Path,
+        node: String,
+        instance_id: Option<String>,
+        checkpoint: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         Ok(NodeApi {
             ledger: LedgerFile::open(ledger)
                 .with_context(|| format!("opening ledger {}", ledger.display()))?
                 .into(),
             node,
             instance_id: instance_id.or_else(detect_instance_id),
+            checkpoint,
         })
     }
 
@@ -62,6 +70,16 @@ impl NodeApi {
             boot_ms: h.boot_ms,
             instance_id: self.instance_id.clone(),
             max_seq: file.ledger().max_seq()?,
+            open: self.still_open(),
+        })
+    }
+
+    /// An unreadable checkpoint must not stop the pull or the node's uptime.
+    fn still_open(&self) -> Option<Vec<UsageInterval>> {
+        let path = self.checkpoint.as_ref()?;
+        open::read(path, &self.node, crate::now_ms()).unwrap_or_else(|e| {
+            eprintln!("mvmeter: reading {}: {e}", path.display());
+            None
         })
     }
 
@@ -249,11 +267,11 @@ pub fn run(
                     bail!("{}", problems.join("; "));
                 }
             }
-            let report = report(&args.store, model, &cfg, from, to)?;
+            let (report, silent) = report(&args.store, model, &cfg, from, to)?;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print_cost(&report, now);
+                print_cost(&report, &silent, now);
             }
             Ok(())
         }
@@ -270,7 +288,7 @@ pub fn run(
                 .with_context(|| format!("reading bill {}", bill.display()))?;
             let bill = Bill::from_csv(&text, bill_node_column, bill_cost_column)
                 .map_err(anyhow::Error::msg)?;
-            let report = report(&args.store, model, &allocation(rates)?, from, to)?;
+            let (report, _) = report(&args.store, model, &allocation(rates)?, from, to)?;
             let r = reconcile(&report.nodes, &bill, *tolerance);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
@@ -317,18 +335,29 @@ fn allocation(rates: Option<&Path>) -> anyhow::Result<AllocationConfig> {
     }
 }
 
+/// The report, and the nodes in it that did not say what is still open there.
 fn report(
     store: &Path,
     model: &PriceModel,
     cfg: &AllocationConfig,
     from: u64,
     to: u64,
-) -> anyhow::Result<FleetReport> {
+) -> anyhow::Result<(FleetReport, Vec<String>)> {
     let store = FleetStore::open(store)
         .with_context(|| format!("opening fleet store {}", store.display()))?;
-    let intervals = store.intervals_in(from, to)?;
+    // Open intervals first: a pull in between may close some, not lose them.
+    let by_node = store.open_by_node()?;
+    let mut intervals = store.intervals_in(from, to)?;
     let nodes = store.nodes_in(from, to)?;
-    Ok(allocate(&intervals, &nodes, model, cfg, from, to))
+    let mut silent: Vec<String> = nodes
+        .iter()
+        .map(|b| b.node.clone())
+        .filter(|n| !by_node.contains_key(n))
+        .collect();
+    silent.dedup();
+    let open = open::not_closed(by_node.into_values().flatten().collect(), &intervals);
+    intervals.extend(open);
+    Ok((allocate(&intervals, &nodes, model, cfg, from, to), silent))
 }
 
 // ------------------------------------------------------------------- pull
@@ -492,7 +521,7 @@ fn money(v: f64) -> String {
 /// The agent's default `--rollover`.
 const ROLLOVER_MS: u64 = 3_600_000;
 
-fn print_cost(r: &FleetReport, now_ms: u64) {
+fn print_cost(r: &FleetReport, silent: &[String], now_ms: u64) {
     println!(
         "{} to {}, by {}, in {}",
         fmt_time(r.from_ms),
@@ -535,10 +564,11 @@ fn print_cost(r: &FleetReport, now_ms: u64) {
         money(r.capacity()),
         r.nodes.len()
     );
-    if r.to_ms.saturating_add(ROLLOVER_MS) > now_ms && r.totals.idle_capacity > 0.0 {
+    if r.to_ms.saturating_add(ROLLOVER_MS) > now_ms && !silent.is_empty() {
         println!(
-            "note: sandboxes still running since the agents' last rollover (1 h by default) are \
-             not in yet; their share of the node counts as idle capacity"
+            "note: {} did not say what is still running there (mvmeter before 0.4, or no agent \
+             checkpoint); up to an hour of it counts as idle capacity",
+            silent.join(", ")
         );
     }
     for n in r.nodes.iter().filter(|n| n.idle() < 0.0) {
@@ -717,7 +747,7 @@ mod tests {
         drop(l);
         let (a, db) = (addr.clone(), node_db.clone());
         std::thread::spawn(move || {
-            let api = NodeApi::open(&db, "node-1".into(), Some("i-1".into())).unwrap();
+            let api = NodeApi::open(&db, "node-1".into(), Some("i-1".into()), None).unwrap();
             http::serve_routes(&a, None, None, |p, q| api.route(p, q))
         });
         std::thread::sleep(Duration::from_millis(150));

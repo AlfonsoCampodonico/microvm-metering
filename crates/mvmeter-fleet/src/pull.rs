@@ -56,6 +56,9 @@ pub fn pull_once(
     if info.vcpus > 0 {
         store.observe_node(&info, now_ms)?;
     }
+    // Read before the ledger pages, so what closes in between is in both and
+    // not in neither.
+    store.set_open(&info.node, info.open.as_deref())?;
     let mut stats = PullStats {
         node: info.node.clone(),
         ..Default::default()
@@ -143,6 +146,7 @@ impl Source for LocalSource {
             boot_ms: host.boot_ms,
             instance_id: self.instance_id.clone(),
             max_seq: db.max_seq()?,
+            open: None,
         })
     }
 

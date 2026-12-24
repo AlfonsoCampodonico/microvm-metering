@@ -160,3 +160,64 @@ fn import_fails_when_lines_were_skipped() {
     assert!(!out.status.success());
     assert_eq!(SqliteLedger::open(&ledger).unwrap().len().unwrap(), 1);
 }
+
+/// Agent's checkpoint, `serve`, `fleet pull` and `fleet cost`, end to end.
+#[test]
+fn fleet_cost_counts_a_sandbox_that_is_still_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ledger, fleet) = (dir.path().join("l.db"), dir.path().join("fleet.db"));
+    drop(SqliteLedger::open(&ledger).unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        dir.path().join("l.db.open.json"),
+        format!(
+            r#"{{"written_ms":{now},"open":[{{"runtime":"firecracker","sandbox_id":"vm",
+                "state":"running","at_ms":{},"cgroup":"/x","counters":{{"cpu_usage_usec":0,
+                "tap_rx_bytes":0,"tap_tx_bytes":0}},"identity":{{"tenant":"acme"}},"vcpus":1,
+                "mem_bytes":1073741824,"seen":{{"at_ms":{now},"counters":{{"cpu_usage_usec":5,
+                "tap_rx_bytes":0,"tap_tx_bytes":0}}}}}}]}}"#,
+            now - 1_000_000
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mvmeter"))
+            .args(["fleet", "--store"])
+            .arg(&fleet)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let pull = |s: &Server| {
+        run(&[
+            "pull",
+            "--every",
+            "0",
+            "--target",
+            &format!("http://{}", s.1),
+        ])
+    };
+
+    let s = serve(&ledger, "127.0.0.1", &["--node", "n"]);
+    pull(&s);
+    let table = run(&["cost"]);
+    assert!(table.contains("acme"), "{table}");
+    assert!(!table.contains("note:"), "{table}");
+    drop(s);
+
+    // Told there is no checkpoint, the node can't say, and cost warns.
+    let s = serve(
+        &ledger,
+        "127.0.0.1",
+        &["--node", "n", "--checkpoint", "none"],
+    );
+    pull(&s);
+    let table = run(&["cost"]);
+    assert!(!table.contains("acme"), "{table}");
+    assert!(table.contains("note: n did not say"), "{table}");
+}

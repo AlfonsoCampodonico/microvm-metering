@@ -23,11 +23,16 @@ change the ledger format, flags and metric names.
 
 - Flag `missed_resume`: with `agent_restart`, a paused VM went on running at some
   point while the agent was down.
-- `mvmeter fleet cost` says so when the window is recent enough for running
-  sandboxes to be missing from it.
+- `/v1/node` reports the intervals still open on the node, read from the agent's
+  checkpoint. `mvmeter serve --checkpoint` says where that is, if the agent does
+  not use the default.
 
 ### Fixed
 
+- `mvmeter fleet cost` counts sandboxes that are still running. They were missing
+  until their interval closed, up to an hour later, and showed as idle capacity
+  meanwhile. Update the nodes and the aggregator; `fleet cost` names the nodes
+  that cannot say yet.
 - A report that a snapshot was uploaded, or its uploaded copy deleted, no longer
   turns a running VM into a snapshotted one, which cost nothing for compute and
   memory until its next resume, restore or stop.

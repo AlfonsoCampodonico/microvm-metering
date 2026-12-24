@@ -24,5 +24,7 @@ serde_json.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+# No version: only a test reads the checkpoint with it.
+mvmeter-fleet = { path = "../mvmeter-fleet" }
 rcgen.workspace = true
 tempfile.workspace = true
