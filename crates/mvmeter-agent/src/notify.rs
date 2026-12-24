@@ -163,6 +163,7 @@ impl Router {
                 missed_start: false,
                 meta: None,
                 snapshot: (!snapshot.is_empty()).then_some(snapshot),
+                counted: None,
             },
         ))
     }

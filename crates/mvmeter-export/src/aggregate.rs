@@ -376,18 +376,21 @@ impl<'a> Accumulator<'a> {
         if self.model.billing.minimum_secs == 0 {
             return;
         }
+        let Some(run) = FirstRun::new(i) else {
+            return;
+        };
         let f = self
             .first
             .entry(i.sandbox_id.clone())
             .or_insert_with(|| First {
-                run: FirstRun::new(i),
+                run: run.clone(),
                 surcharge: vec![],
             });
         if f.run.starts_after(i) {
             for (key, p) in f.surcharge.drain(..) {
                 s.points.entry(key).or_default().add_costs_of(&p, -1.0);
             }
-            f.run = FirstRun::new(i);
+            f.run = run;
         } else if f.run.covers(i) {
             f.run.extend(i);
         } else {
@@ -536,8 +539,12 @@ pub(crate) mod tests {
         });
         model.billing.minimum_secs = 60;
         let dims = [Dimension::Tenant, Dimension::State];
-        // Feed b, then a's paused interval, then a's earlier running one,
+        // Feed a's second run, b, a's paused interval, then a's first run,
         // which must take over a's minimum.
+        let mut again = is[0].clone();
+        again.interval_id = "a-again".into();
+        (again.start_ms, again.end_ms) = (30_000, 40_000);
+        is.push(again);
         is.reverse();
         let mut acc = Accumulator::new(&model, &dims);
         for i in &is {
@@ -568,7 +575,7 @@ pub(crate) mod tests {
         let paused = &got.points[&vec!["acme".to_string(), "paused".to_string()]];
         assert!(paused.cost_compute.abs() < 1e-9);
         let running = &got.points[&vec!["acme".to_string(), "running".to_string()]];
-        assert!((running.cost_compute - 120.0).abs() < 1e-9, "{running:?}");
+        assert!((running.cost_compute - 140.0).abs() < 1e-9, "{running:?}");
     }
 
     #[test]

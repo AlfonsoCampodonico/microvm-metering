@@ -39,8 +39,8 @@ pub struct BillingRules {
     /// `0` (the default) bills exact milliseconds.
     #[serde(default)]
     pub granularity_secs: u64,
-    /// Bill at least this many seconds per sandbox, applied to its first
-    /// stretch in one state (see [`PriceModel::price`]).
+    /// Bill at least this many seconds per sandbox, applied to its first run
+    /// (see [`FirstRun`]). A sandbox that never ran has no minimum.
     #[serde(default)]
     pub minimum_secs: u64,
     /// Leave pod overhead (`overhead_cpu_millis`, `overhead_mem_bytes`)
@@ -65,8 +65,10 @@ impl BillingRules {
     }
 }
 
-/// The first stretch of a sandbox, which is what `minimum_secs` applies to:
-/// its earliest interval plus any that continue it.
+/// The first run of a sandbox, which is what `minimum_secs` applies to: its
+/// earliest running interval plus any that continue it. A running interval
+/// of no length is not a run: a VM restored or started paused has one, and
+/// runs later. One flagged `missed_start` is, since its length is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FirstRun {
     start_ms: u64,
@@ -76,22 +78,29 @@ pub struct FirstRun {
 }
 
 impl FirstRun {
-    pub fn new(i: &UsageInterval) -> Self {
-        Self {
+    /// `None` if `i` is not (part of) a run.
+    pub fn new(i: &UsageInterval) -> Option<Self> {
+        Self::is_run(i).then(|| Self {
             start_ms: i.run_start(),
             state: i.state,
             head: i.run_start_ms.is_none().then(|| i.interval_id.clone()),
-        }
+        })
     }
 
-    /// Whether `i` belongs to an earlier stretch than this one.
+    fn is_run(i: &UsageInterval) -> bool {
+        i.state == SandboxState::Running
+            && (i.end_ms > i.run_start() || i.flags.iter().any(|f| f == "missed_start"))
+    }
+
+    /// Whether `i` belongs to an earlier run than this one.
     pub fn starts_after(&self, i: &UsageInterval) -> bool {
-        i.run_start() < self.start_ms
+        Self::is_run(i) && i.run_start() < self.start_ms
     }
 
     /// Whether `i` is part of this stretch.
     pub fn covers(&self, i: &UsageInterval) -> bool {
-        i.run_start() == self.start_ms
+        Self::is_run(i)
+            && i.run_start() == self.start_ms
             && i.state == self.state
             && (i.run_start_ms.is_some() || self.head.as_ref().is_none_or(|h| *h == i.interval_id))
     }
@@ -103,7 +112,7 @@ impl FirstRun {
         }
     }
 
-    /// The first stretch of every sandbox in `intervals`.
+    /// The first run of every sandbox in `intervals` that has one.
     pub fn index<'a>(
         intervals: impl IntoIterator<Item = &'a UsageInterval>,
     ) -> HashMap<String, FirstRun> {
@@ -111,9 +120,11 @@ impl FirstRun {
         for i in intervals {
             match out.get_mut(&i.sandbox_id) {
                 None => {
-                    out.insert(i.sandbox_id.clone(), FirstRun::new(i));
+                    if let Some(f) = FirstRun::new(i) {
+                        out.insert(i.sandbox_id.clone(), f);
+                    }
                 }
-                Some(f) if f.starts_after(i) => *f = FirstRun::new(i),
+                Some(f) if f.starts_after(i) => *f = FirstRun::new(i).unwrap_or(f.clone()),
                 Some(f) if f.covers(i) => f.extend(i),
                 Some(_) => {}
             }
@@ -310,8 +321,11 @@ impl PriceModel {
             Some(_) => {
                 let before = i.start_ms.saturating_sub(i.run_start()) as f64 / 1000.0;
                 let upto = i.end_ms.max(i.start_ms).saturating_sub(i.run_start()) as f64 / 1000.0;
-                self.billing.billable_secs(upto, first_run)
-                    - self.billing.billable_secs(before, first_run)
+                // An empty first part paid nothing, not a minimum.
+                self.billing.billable_secs(upto, first_run && upto > 0.0)
+                    - self
+                        .billing
+                        .billable_secs(before, first_run && before > 0.0)
             }
         };
         let mut c = CostRecord::price_secs(i, self.card_for(&i.node), secs);
@@ -456,6 +470,33 @@ mod tests {
             let sum: f64 = m.price_all(&is).iter().map(|c| c.total()).sum();
             assert_eq!(sum, whole, "{order:?}");
         }
+    }
+
+    #[test]
+    fn the_minimum_goes_to_the_first_real_run() {
+        let mut m = PriceModel::from(card("a", 1.0));
+        m.billing.minimum_secs = 60;
+        let total = |is: &[UsageInterval]| -> f64 {
+            m.price_all(is).iter().map(|c| c.compute).sum::<f64>()
+        };
+        // Restored paused, then resumed.
+        let empty = interval("s", "n", "t", 0, 0);
+        let mut paused = interval("s", "n", "t", 0, 200);
+        paused.interval_id = "p".into();
+        paused.state = SandboxState::Paused;
+        let run = |secs: u64| interval("s", "n", "t", 200, 200 + secs * 1_000);
+        assert_eq!(total(&[empty.clone(), paused.clone(), run(100)]), 100.0);
+        assert_eq!(total(&[empty.clone(), paused.clone(), run(5)]), 60.0);
+        assert_eq!(total(&[empty.clone(), paused]), 0.0);
+        // The agent stopped as it started: the rest continues the empty part.
+        let mut rest = interval("s", "n", "t", 0, 5_000);
+        rest.interval_id = "r".into();
+        rest.run_start_ms = Some(0);
+        assert_eq!(total(&[empty.clone(), rest]), 60.0);
+        // A whole run nobody saw has no length, but it was one.
+        let mut missed = empty;
+        missed.flags = vec!["missed_start".into()];
+        assert_eq!(total(&[missed]), 60.0);
     }
 
     #[test]

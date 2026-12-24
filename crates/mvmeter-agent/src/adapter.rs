@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use mvmeter_core::Identity;
 
-use crate::snapshot::SnapshotRef;
+use crate::{checkpoint::Counters, snapshot::SnapshotRef};
 
 /// Lifecycle transitions a runtime adapter can report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub struct LifecycleEvent {
     /// The whole run happened before the agent could observe it (the cgroup
     /// was already empty again with CPU time on it). The start time is
     /// unknown, so the interval is near zero length, but its CPU and memory
-    /// counters are complete because the cgroup was fresh.
+    /// counters are complete: they are those of the cgroup less `counted`.
     pub missed_start: bool,
     /// Who the sandbox belongs to and what it was given, when the adapter
     /// knows (e.g. from the Kubernetes pod). `None` falls back to the
@@ -42,6 +42,10 @@ pub struct LifecycleEvent {
     /// On `Snapshot`: where the snapshot is, or how big it is, so its
     /// storage can be metered until it is restored or deleted.
     pub snapshot: Option<SnapshotRef>,
+    /// On a `Start` with a baseline of zero (`missed_start`, or
+    /// [`SandboxMeta::cgroup_fresh`]): what earlier runs in the same cgroup
+    /// used, already metered, so it is not counted again.
+    pub counted: Option<Box<Counters>>,
 }
 
 /// Identity and allocation an adapter got from its orchestrator.

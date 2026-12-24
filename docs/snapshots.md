@@ -39,7 +39,10 @@ A Firecracker memory file is as large as guest memory but sparse; a diff
 snapshot even more so. Each snapshot of the same sandbox adds its paths, so
 a full snapshot followed by diffs is counted as the sum. A directory too big to
 measure at once is measured in the background, and the last known size stands
-until then.
+until then. When the size changes by 10% or more (and 1 MiB), the interval is
+closed and the next one opens at the new size; until then smaller changes are
+billed at the largest size seen. Paths that do not exist yet when they are
+reported are looked for every 30 s, for 5 minutes.
 
 ## Object storage (S3)
 
@@ -62,12 +65,17 @@ store deduplicates chunks across snapshots, report the chunks this
 snapshot's manifest references: a chunk shared by two snapshots is then
 counted for both, which errs on the side of the snapshot's owner paying.
 
+A report with only `snapshot_object_bytes` never changes the state of a
+running VM, so it can arrive after the VM was woken. If a snapshot goes
+straight to object storage, send `pause` before it. A report of 0 leaves the
+state alone in every case.
+
 ## When it stops counting
 
 | Part | Stops counting when |
 | --- | --- |
 | files on the node | every path is gone (checked every 30 s), or `discard` |
-| object storage | a report of 0, `discard`, or a new VMM starting or restoring under the same sandbox ID |
+| object storage | a report of 0, `discard`, or a new VMM starting or restoring under the same sandbox ID, also while the agent was down |
 
 ```bash
 sudo mvmeter-agent notify vm1 discard   # all of it, everywhere

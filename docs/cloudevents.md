@@ -151,7 +151,7 @@ to the ledger since the last successful one:
   to that run to skip old intervals (they are passed over for good, not
   held back).
 - Intervals are priced against the whole ledger, so `billing.minimum_secs`
-  lands on each sandbox's real first interval even when that interval went
+  lands on each sandbox's real first run even when that run went
   out in an earlier run.
 - Without `--events-endpoint` it prints the new events and moves the cursor
   on, for piping into another sender.
@@ -222,9 +222,9 @@ the interval events. Schema in [tokens.md](tokens.md#metrics-and-cloudevents).
   mvmeter's own estimate from `--rates`. A billing system with its own prices
   should meter `usage` and ignore `cost`.
 - **Minimum billable time with `--since` alone.** Without a checkpoint,
-  `billing.minimum_secs` applies to the earliest interval of each sandbox
+  `billing.minimum_secs` applies to the first run of each sandbox
   *in the intervals read*. A sandbox that started before the `--since`
-  window has its first in-window interval treated as its first, so `cost`
+  window has its first in-window run treated as its first, so `cost`
   can come out higher than in a full export, and the first version a
   receiver keeps wins. Use `--events-checkpoint`, which prices against the
   whole ledger, or meter `usage` instead of `cost`.

@@ -67,7 +67,7 @@
     "flags": {
       "type": "array",
       "description": "Data-quality markers.",
-      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "agent_restart", "missed_stop", "mem_peak_lifetime", "identity_missing", "vmm_exited", "snapshot_size_unknown", "alloc_unknown"] }
+      "items": { "enum": ["partial_start", "missed_start", "stats_lost", "agent_shutdown", "agent_restart", "missed_stop", "missed_resume", "mem_peak_lifetime", "identity_missing", "vmm_exited", "snapshot_size_unknown", "alloc_unknown"] }
     },
     "run_start_ms": { "type": "integer", "minimum": 0, "description": "Set when the interval continues an earlier one in the same state with nothing in between (the agent restarted, or closed a long interval to write it down): when that stretch began. Billing rounds and applies minimums to the whole stretch. Omitted on an interval that begins at a lifecycle event." }
   }

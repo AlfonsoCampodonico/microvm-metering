@@ -200,16 +200,23 @@ impl SqliteLedger {
             .unwrap_or(0))
     }
 
-    /// The sandbox's first stretch in one state, the one `PriceModel::price`
-    /// applies `minimum_secs` to. Lets a reader that sees only some rows
+    /// The sandbox's first run, the one `PriceModel::price` applies
+    /// `minimum_secs` to. Lets a reader that sees only some rows
     /// price them as a full read would.
     pub fn first_run(&self, sandbox_id: &str) -> Result<Option<FirstRun>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT body FROM intervals WHERE sandbox_id = ?1 ORDER BY start_ms, seq LIMIT 1",
+            "SELECT body FROM intervals WHERE sandbox_id = ?1 AND state = 'running'
+             ORDER BY start_ms, seq",
         )?;
-        let body: Option<String> = stmt.query_row([sandbox_id], |r| r.get(0)).optional()?;
-        body.map(|b| Ok(FirstRun::new(&serde_json::from_str(&b)?)))
-            .transpose()
+        // Nearly always the first row; empty intervals before it are rare.
+        let mut rows = stmt.query([sandbox_id])?;
+        while let Some(r) = rows.next()? {
+            let first = FirstRun::new(&serde_json::from_str(&r.get::<_, String>(0)?)?);
+            if first.is_some() {
+                return Ok(first);
+            }
+        }
+        Ok(None)
     }
 
     /// See [`crate::each_sandbox`]. Everything is read from one snapshot of

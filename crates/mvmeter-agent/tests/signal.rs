@@ -188,3 +188,72 @@ fn a_long_lived_sandbox_shows_up_while_running() {
     assert_eq!(all[1].start_ms, all[0].end_ms);
     assert_eq!(all[1].run_start_ms, Some(all[0].start_ms));
 }
+
+/// Doesn't outlive a failed test.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Whatever is in the ledger, the checkpoint has gone past it: a crash at
+/// any moment keeps the state of a paused VM.
+#[test]
+fn the_checkpoint_is_ahead_of_the_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("intervals.jsonl");
+    let checkpoint = state.path().join("intervals.jsonl.open.json");
+    let socket = state.path().join("events.sock");
+    let cg = root.path().join("vm-1");
+    fs::create_dir(&cg).unwrap();
+    write(&cg, true, 1_000);
+    let bin = env!("CARGO_BIN_EXE_mvmeter-agent");
+    let a = Command::new(bin)
+        .args(["--node", "n", "--rollover", "1s", "--cgroup-root"])
+        .arg(root.path())
+        .arg("--ledger")
+        .arg(&ledger)
+        .arg("--event-socket")
+        .arg(&socket)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut a = Killed(a);
+    wait_for("the event socket", || socket.exists());
+    wait_for("a pause", || {
+        Command::new(bin)
+            .args(["notify", "vm-1", "pause", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut seen = 0;
+    while Instant::now() < until {
+        // Whole lines only; the ledger first, since both move on.
+        let text = fs::read_to_string(&ledger).unwrap_or_default();
+        let done = text.rfind('\n').map_or("", |n| &text[..n]);
+        if let Some(l) = done.lines().last() {
+            let i: UsageInterval = serde_json::from_str(l).unwrap();
+            let cp = mvmeter_agent::checkpoint::load(&checkpoint);
+            let open = cp.open.iter().find(|c| c.sandbox_id == "vm-1").unwrap();
+            assert!(open.at_ms >= i.end_ms, "{} < {}", open.at_ms, i.end_ms);
+            seen = done.lines().count();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    a.0.kill().unwrap();
+    a.0.wait().unwrap();
+    assert!(seen > 3, "{seen} intervals");
+
+    // What the crash left goes on as paused.
+    term(agent(root.path(), &ledger));
+    let last = read(&ledger).pop().unwrap();
+    assert_eq!(last.state, mvmeter_core::SandboxState::Paused);
+}

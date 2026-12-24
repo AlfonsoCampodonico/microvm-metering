@@ -26,6 +26,7 @@ fn ev(kind: LifecycleKind, at_ms: u64, cg: &Path, partial: bool) -> LifecycleEve
         missed_start: false,
         meta: None,
         snapshot: None,
+        counted: None,
     }
 }
 
@@ -445,4 +446,42 @@ fn missing_allocation_is_flagged() {
         .handle(&ev(LifecycleKind::Stop, 1_000, &cg, false))
         .unwrap();
     assert_eq!(i.flags, ["alloc_unknown"]);
+}
+
+#[test]
+fn a_resume_nobody_reported_is_seen_in_the_cpu() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    let cpu = |user: u64, system: u64| {
+        write(&cg, true, user + system);
+        let t = format!(
+            "usage_usec {}\nuser_usec {user}\nsystem_usec {system}\n",
+            user + system
+        );
+        fs::write(cg.join("cpu.stat"), t).unwrap();
+    };
+    // 60 s down: the guest ran, or the VMM only wrote a snapshot.
+    for (user, system, next) in [
+        (50_000_000, 1_000_000, SandboxState::Running),
+        (300_000, 9_000_000, SandboxState::Paused),
+    ] {
+        cpu(0, 0);
+        let mut a = collector(ids.path());
+        a.handle(&ev(LifecycleKind::Start, 0, &cg, false));
+        a.handle(&ev(LifecycleKind::Pause, 1_000, &cg, false));
+        let (_, carried) = a.shutdown(2_000);
+        cpu(user, system);
+        let mut b = collector(ids.path()).resume(carried, a.seq());
+        let gap = b
+            .handle(&ev(LifecycleKind::Start, 62_000, &cg, true))
+            .unwrap();
+        assert_eq!(gap.state, SandboxState::Paused, "resumed at some point");
+        assert_eq!(
+            gap.flags.contains(&"missed_resume".to_string()),
+            next == SandboxState::Running
+        );
+        let (closed, _) = b.shutdown(70_000);
+        assert_eq!(closed[0].state, next);
+    }
 }

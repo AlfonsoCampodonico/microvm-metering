@@ -19,6 +19,7 @@ fn ev(kind: LifecycleKind, at_ms: u64, cg: &Path) -> LifecycleEvent {
         missed_start: false,
         meta: None,
         snapshot: None,
+        counted: None,
     }
 }
 

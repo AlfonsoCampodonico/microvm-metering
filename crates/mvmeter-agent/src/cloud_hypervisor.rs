@@ -24,10 +24,11 @@
 //! stop.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     fs,
     io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -105,6 +106,7 @@ fn stop(id: &str, at_ms: u64, cgroup_path: PathBuf) -> LifecycleEvent {
         missed_start: false,
         meta: None,
         snapshot: None,
+        counted: None,
     }
 }
 
@@ -135,6 +137,61 @@ pub struct EventMonitorWatcher {
     cgroups: HashMap<WatchDescriptor, String>,
     pending: VecDeque<LifecycleEvent>,
     buf: Vec<u8>,
+    proc_root: PathBuf,
+    /// Event files some process had open for writing at startup (see
+    /// [`event_writers`]), once needed.
+    writers: Option<Option<HashSet<(u64, u64)>>>,
+}
+
+/// The `*.events` files that are open for writing, by device and inode. A
+/// VMM keeps its event file open for as long as it lives, so a file nobody
+/// writes to belongs to one that is gone. `None` if this process can't see
+/// every other one: it is not in the host's PID namespace, or not allowed.
+fn event_writers(proc_root: &Path) -> Option<HashSet<(u64, u64)>> {
+    /// `PROC_PID_INIT_INO`, the same on every Linux host.
+    const HOST_PID_NS: &str = "pid:[4026531836]";
+    let ns = fs::read_link(proc_root.join("self/ns/pid")).ok()?;
+    if ns.as_os_str() != HOST_PID_NS {
+        return None;
+    }
+    let mut out = HashSet::new();
+    for p in fs::read_dir(proc_root).ok()?.flatten() {
+        let name = p.file_name();
+        if !name.to_str()?.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let fds = match fs::read_dir(p.path().join("fd")) {
+            Ok(fds) => fds,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return None,
+            Err(_) => continue, // exited meanwhile
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            if !target.to_string_lossy().ends_with(SUFFIX) {
+                continue;
+            }
+            let info = p.path().join("fdinfo").join(fd.file_name());
+            let writes = fs::read_to_string(info).is_ok_and(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("flags:"))
+                    .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+                    .is_some_and(|f| f & 0o3 != 0)
+            });
+            if let (true, Ok(m)) = (writes, fs::metadata(fd.path())) {
+                out.insert((m.dev(), m.ino()));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// When the host booted.
+fn boot_ms(proc_root: &Path) -> Option<u64> {
+    let stat = fs::read_to_string(proc_root.join("stat")).ok()?;
+    let secs = stat.lines().find_map(|l| l.strip_prefix("btime "))?;
+    Some(secs.trim().parse::<u64>().ok()? * 1000)
 }
 
 impl EventMonitorWatcher {
@@ -142,6 +199,15 @@ impl EventMonitorWatcher {
     /// agent starts are reported with `partial_start`; finished ones are
     /// treated as already metered.
     pub fn new(dir: impl Into<PathBuf>, cgroup_root: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_proc_root(dir, cgroup_root, "/proc")
+    }
+
+    /// [`EventMonitorWatcher::new`] with `/proc` elsewhere, for tests.
+    pub fn with_proc_root(
+        dir: impl Into<PathBuf>,
+        cgroup_root: impl Into<PathBuf>,
+        proc_root: impl Into<PathBuf>,
+    ) -> io::Result<Self> {
         let dir = dir.into();
         let inotify = Inotify::init()?;
         let dir_wd = inotify.watches().add(
@@ -159,6 +225,8 @@ impl EventMonitorWatcher {
             cgroups: HashMap::new(),
             pending: VecDeque::new(),
             buf: vec![0; 64 * 1024],
+            proc_root: proc_root.into(),
+            writers: None,
         };
         w.watch_cgroup_root();
         for name in w.event_files()? {
@@ -432,6 +500,7 @@ impl EventMonitorWatcher {
                     missed_start: false,
                     meta: None,
                     snapshot: None,
+                    counted: None,
                 });
             }
         }
@@ -444,7 +513,21 @@ impl EventMonitorWatcher {
         }
 
         if initial_scan && before == VmState::Off && f.state != VmState::Off {
-            if cgroup::populated(&cgroup_path).ok() == Some(false) {
+            let dead = match cgroup::populated(&cgroup_path) {
+                Ok(populated) => !populated,
+                // No cgroup: removed after the VMM died, or never made.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let writers = self
+                        .writers
+                        .get_or_insert_with(|| event_writers(&self.proc_root));
+                    match writers {
+                        Some(w) => !w.contains(&(meta.dev(), meta.ino())),
+                        None => boot_ms(&self.proc_root).is_some_and(|b| mtime_ms < b),
+                    }
+                }
+                Err(_) => false,
+            };
+            if dead {
                 // It died without a last event while nobody was looking.
                 f.state = VmState::Off;
                 return;
@@ -459,6 +542,7 @@ impl EventMonitorWatcher {
                 missed_start: false,
                 meta: None,
                 snapshot: None,
+                counted: None,
             };
             let follow_up = match f.state {
                 VmState::Paused => Some(LifecycleKind::Pause),

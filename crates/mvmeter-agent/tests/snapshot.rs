@@ -26,6 +26,7 @@ fn ev(kind: LifecycleKind, at_ms: u64, cg: &Path) -> LifecycleEvent {
         missed_start: false,
         meta: None,
         snapshot: None,
+        counted: None,
     }
 }
 
@@ -497,4 +498,157 @@ fn object_storage_is_priced_at_its_own_rate() {
     let mut m = model();
     m.default.object_gb_month = Some(0.5 * 30.0 * 86_400.0); // $0.5 per GB-second
     assert!((m.price(&held, false).snapshot - 5.0).abs() < 1e-9);
+}
+
+fn report(at_ms: u64, cg: &Path, bytes: u64) -> LifecycleEvent {
+    snap(
+        at_ms,
+        cg,
+        SnapshotRef {
+            paths: vec![],
+            bytes: Some(bytes),
+        },
+    )
+}
+
+#[test]
+fn a_size_report_leaves_a_running_vm_running() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    let mem = root.path().join("mem");
+    fs::write(&mem, vec![1u8; 100_000]).unwrap();
+    let mut c = collector(ids.path());
+    write(&cg, true, 0);
+    c.handle(&ev(LifecycleKind::Start, 0, &cg));
+    c.handle(&ev(LifecycleKind::Pause, 1_000, &cg));
+    c.handle(&snap(
+        2_000,
+        &cg,
+        SnapshotRef {
+            paths: vec![mem],
+            bytes: None,
+        },
+    ));
+    c.handle(&ev(LifecycleKind::Resume, 3_000, &cg));
+    // The upload finishes after the VM went on, then that copy is deleted.
+    let before = c.handle(&report(4_000, &cg, 5_000)).unwrap();
+    assert_eq!(before.resources.snapshot_object_bytes, 0);
+    assert!(c.handle(&report(4_500, &cg, 5_000)).is_none(), "no news");
+    let during = c.handle(&report(5_000, &cg, 0)).unwrap();
+    assert_eq!(during.resources.snapshot_object_bytes, 5_000);
+    // Deleting a copy does not make a paused VM a snapshotted one either.
+    c.handle(&ev(LifecycleKind::Pause, 6_000, &cg)).unwrap();
+    assert!(c.handle(&report(6_500, &cg, 0)).is_none());
+    write(&cg, false, 0);
+    let paused = c.handle(&ev(LifecycleKind::Stop, 7_000, &cg)).unwrap();
+    assert_eq!(before.state, SandboxState::Running);
+    assert_eq!(during.state, SandboxState::Running);
+    assert_eq!(during.run_start_ms, Some(3_000), "one stretch");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert_eq!((paused.start_ms, paused.end_ms), (6_000, 7_000));
+}
+
+#[test]
+fn a_new_vmm_seen_after_a_restart_releases_the_uploaded_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    write(&cg, true, 0);
+    let mut a = collector(ids.path());
+    a.handle(&ev(LifecycleKind::Start, 0, &cg));
+    a.handle(&ev(LifecycleKind::Pause, 500, &cg));
+    a.handle(&report(1_000, &cg, 5_000)).unwrap();
+    let (_, carried) = a.shutdown(2_000);
+    let partial = |at_ms| LifecycleEvent {
+        partial_start: true,
+        ..ev(LifecycleKind::Start, at_ms, &cg)
+    };
+
+    // The same VMM still holds it.
+    let mut b = collector(ids.path()).resume(carried.clone(), a.seq());
+    b.handle(&partial(3_000)).unwrap();
+    let (closed, _) = b.shutdown(4_000);
+    assert_eq!(closed[0].resources.snapshot_object_bytes, 5_000);
+
+    // Killed and restored under the same ID while the agent was down.
+    fs::rename(&cg, root.path().join("old")).unwrap();
+    write(&cg, true, 0);
+    let mut b = collector(ids.path()).resume(carried, a.seq());
+    b.handle(&partial(3_000));
+    write(&cg, false, 0);
+    let run = b.handle(&ev(LifecycleKind::Stop, 4_000, &cg)).unwrap();
+    assert_eq!(run.state, SandboxState::Running);
+    assert_eq!(run.resources.snapshot_object_bytes, 0);
+    assert_eq!(b.open_count(), 0, "nothing left held");
+}
+
+#[test]
+fn a_resized_snapshot_gets_a_new_interval() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    let (full, diff) = (root.path().join("full"), root.path().join("diff"));
+    fs::write(&full, vec![1u8; 4_000_000]).unwrap();
+    fs::write(&diff, vec![1u8; 100_000]).unwrap();
+    let mut c = collector(ids.path());
+    c.handle(&snap(
+        0,
+        &cg,
+        SnapshotRef {
+            paths: vec![full.clone(), diff.clone()],
+            bytes: None,
+        },
+    ));
+    assert!(c.check_snapshots(30_000).is_empty(), "same size");
+    fs::remove_file(&full).unwrap();
+    let big = c.check_snapshots(60_000);
+    assert_eq!(big.len(), 1);
+    assert!(big[0].resources.snapshot_bytes >= 4_100_000);
+    fs::remove_file(&diff).unwrap();
+    let small = c.check_snapshots(90_000);
+    assert_eq!((small[0].start_ms, small[0].end_ms), (60_000, 90_000));
+    let left = small[0].resources.snapshot_bytes;
+    assert!((100_000..1_000_000).contains(&left), "{left}");
+    assert_eq!(small[0].run_start_ms, Some(0));
+    assert_eq!(c.open_count(), 0);
+}
+
+#[test]
+fn a_snapshot_reported_before_it_is_written_is_priced() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = ids();
+    let cg = root.path().join("vm-1");
+    let late = root.path().join("late");
+    let mut c = collector(ids.path());
+    write(&cg, true, 0);
+    c.handle(&ev(LifecycleKind::Start, 0, &cg));
+    let r = SnapshotRef {
+        paths: vec![late.clone()],
+        bytes: None,
+    };
+    c.handle(&snap(1_000, &cg, r.clone())).unwrap();
+    assert!(c.check_snapshots(30_000).is_empty());
+    fs::write(&late, vec![1u8; 1_000_000]).unwrap();
+    assert!(c.check_snapshots(60_000).is_empty());
+    write(&cg, false, 0);
+    let i = c.handle(&ev(LifecycleKind::Stop, 70_000, &cg)).unwrap();
+    assert!(i.resources.snapshot_bytes >= 1_000_000);
+    assert!(i.flags.is_empty(), "{:?}", i.flags);
+    assert_eq!(c.open_count(), 1, "outlives the VMM");
+
+    // Never written: given up after a few minutes.
+    fs::remove_file(&late).unwrap();
+    let mut c = collector(ids.path());
+    c.handle(&snap(0, &cg, r));
+    assert_eq!(c.open_count(), 1);
+    let ended: Vec<_> = (1..=20)
+        .flat_map(|n| c.check_snapshots(n * 30_000))
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0].end_ms <= 300_000);
+    assert!(ended[0]
+        .flags
+        .contains(&"snapshot_size_unknown".to_string()));
+    assert_eq!(c.open_count(), 0);
 }

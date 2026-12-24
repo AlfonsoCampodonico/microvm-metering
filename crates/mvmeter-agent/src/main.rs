@@ -36,6 +36,8 @@ use mvmeter_agent::{
     pod, shutdown, Collector, IdleSampler,
 };
 
+use mvmeter_core::UsageInterval;
+
 /// Meter microVMs on this host and append usage intervals to a ledger.
 #[derive(Parser)]
 #[command(version, args_conflicts_with_subcommands = true)]
@@ -495,7 +497,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         failing: false,
     };
     // Replaces the last run's checkpoint before anything new is metered.
-    store.write(&collectors, &ledger);
+    store.write(&collectors, &ledger, &[]);
 
     // Runs until an adapter stops: without it, intervals would go missing,
     // so exit and let the supervisor restart the agent.
@@ -568,11 +570,15 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             }
         };
         let mut closed = Vec::new();
+        // The checkpoint has to know what comes next before the ledger has
+        // what just ended, or a crash in between forgets the state.
+        let mut ahead = false;
         match feed {
             Some(Feed::Event(rt, ev)) => {
                 if let Some(collector) = collectors.get_mut(rt) {
                     closed.extend(collector.handle(&ev));
                     closed.extend(collector.take_extra());
+                    ahead = collector.open_not_running(&ev.sandbox_id);
                     dirty = true;
                 }
             }
@@ -589,6 +595,13 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             }
             None => {}
         }
+        ahead &= ledger.waiting().len() < 1000
+            && collectors
+                .values()
+                .map(Collector::open_count)
+                .sum::<usize>()
+                <= CHECKPOINT_AHEAD_MAX;
+        let from_event = closed.len();
         let now = mvmeter_agent::now_ms();
         if !settled && started.elapsed() >= SETTLE_AFTER {
             for c in collectors.values_mut() {
@@ -632,6 +645,10 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             dirty |= metering;
         }
         dirty |= !closed.is_empty();
+        // Rollovers and the like come in batches: one write for all.
+        if closed.len() > from_event || (ahead && !closed.is_empty()) {
+            store.write(&collectors, &ledger, &closed);
+        }
         for interval in closed {
             ledger.append(interval)?;
         }
@@ -639,7 +656,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             ledger.flush();
         }
         if dirty && store.last.elapsed() >= checkpoint_after {
-            store.write(&collectors, &ledger);
+            store.write(&collectors, &ledger, &[]);
             dirty = false;
         }
     }
@@ -692,15 +709,23 @@ impl CheckpointFile {
         }
     }
 
-    /// Save what is open now, for a next run after a crash.
-    fn write(&mut self, collectors: &HashMap<&'static str, Collector>, ledger: &Writer) {
+    /// Save what is open now, for a next run after a crash. `closing` are
+    /// intervals about to go into the ledger: the next run adds the ones
+    /// that did not make it.
+    fn write(
+        &mut self,
+        collectors: &HashMap<&'static str, Collector>,
+        ledger: &Writer,
+        closing: &[UsageInterval],
+    ) {
         self.last = Instant::now();
         let Some(path) = &self.path else { return };
-        let cp = self.build(
+        let mut cp = self.build(
             collectors.values().flat_map(Collector::carry),
             collectors,
             ledger,
         );
+        cp.unwritten.extend_from_slice(closing);
         match checkpoint::write(path, &cp) {
             Ok(()) => self.failing = false,
             Err(e) if !self.failing => {
@@ -773,6 +798,11 @@ fn spawn_pruner(ledger: PathBuf, keep: Duration) {
         std::thread::sleep(PRUNE_EVERY);
     });
 }
+
+/// Up to how many open sandboxes a pause or snapshot goes into the checkpoint
+/// before the interval it closed goes into the ledger. Each time rewrites the
+/// whole file; past this, it waits for the next regular write.
+const CHECKPOINT_AHEAD_MAX: usize = 256;
 
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")

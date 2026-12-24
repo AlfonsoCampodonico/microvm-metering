@@ -77,6 +77,8 @@ fn restore_starts_paused_and_restart_reports_running_vms() {
     // A VM that was already running, and one that already finished.
     let running = dir.path().join("live.events");
     fs::write(&running, "").unwrap();
+    // A live VMM has its event file open.
+    let _vmm = OpenOptions::new().append(true).open(&running).unwrap();
     emit(&running, 0, "vm", "booting");
     let done = dir.path().join("done.events");
     fs::write(&done, "").unwrap();
@@ -176,4 +178,58 @@ fn a_vmm_that_died_before_the_agent_started_is_not_metered() {
         (ev.sandbox_id.as_str(), ev.kind),
         ("live", LifecycleKind::Stop)
     );
+}
+
+#[test]
+fn a_vmm_whose_cgroup_is_gone_is_alive_only_if_it_has_its_event_file_open() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let cg = tempfile::tempdir().unwrap();
+    for id in ["dead", "live"] {
+        let file = dir.path().join(format!("{id}.events"));
+        fs::write(&file, "").unwrap();
+        emit(&file, 0, "vm", "booting");
+    }
+    let started = |proc: &Path| {
+        let mut w =
+            EventMonitorWatcher::with_proc_root(dir.path(), cg.path(), proc.to_path_buf()).unwrap();
+        // Something after the startup scan, so there is always an event.
+        let end = dir.path().join("zz.events");
+        fs::write(&end, "").unwrap();
+        emit(&end, 0, "vm", "booting");
+        let mut ids = vec![];
+        loop {
+            let ev = w.next_event().unwrap().unwrap();
+            if ev.sandbox_id == "zz" {
+                fs::remove_file(&end).unwrap();
+                return ids;
+            }
+            ids.push(ev.sandbox_id);
+        }
+    };
+
+    // The host's /proc: every process can be looked at.
+    let proc = tempfile::tempdir().unwrap();
+    let p = proc.path();
+    for d in ["self/ns", "7/fd", "7/fdinfo", "8/fd", "8/fdinfo"] {
+        fs::create_dir_all(p.join(d)).unwrap();
+    }
+    symlink("pid:[4026531836]", p.join("self/ns/pid")).unwrap();
+    symlink(dir.path().join("live.events"), p.join("7/fd/3")).unwrap();
+    fs::write(p.join("7/fdinfo/3"), "pos:\t0\nflags:\t0100001\n").unwrap();
+    // Reading it (a log shipper) is not writing it.
+    symlink(dir.path().join("dead.events"), p.join("8/fd/3")).unwrap();
+    fs::write(p.join("8/fdinfo/3"), "pos:\t0\nflags:\t0100000\n").unwrap();
+    assert_eq!(started(p), ["live"]);
+
+    // Another PID namespace: only a reboot since says they are gone.
+    let proc = tempfile::tempdir().unwrap();
+    let p = proc.path();
+    fs::create_dir_all(p.join("self/ns")).unwrap();
+    symlink("pid:[4026532000]", p.join("self/ns/pid")).unwrap();
+    fs::write(p.join("stat"), "cpu 1 2\nbtime 1000\n").unwrap();
+    assert_eq!(started(p), ["dead", "live"]);
+    let later = mvmeter_agent::now_ms() / 1000 + 60;
+    fs::write(p.join("stat"), format!("cpu 1 2\nbtime {later}\n")).unwrap();
+    assert!(started(p).is_empty());
 }

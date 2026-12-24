@@ -23,7 +23,7 @@ use std::{
 
 use mvmeter_core::{Identity, SandboxState, UsageInterval};
 
-use crate::{adapter::SandboxMeta, snapshot::Hold};
+use crate::{adapter::SandboxMeta, cgroup, snapshot::Hold};
 use serde::{Deserialize, Serialize};
 
 /// Counters at the moment an interval was closed by the shutdown flush.
@@ -43,6 +43,26 @@ pub struct Counters {
     pub tap_rx_packets: u64,
     pub tap_tx_bytes: u64,
     pub tap_tx_packets: u64,
+}
+
+impl Counters {
+    /// The cgroup's part of them; the tap's stay zero.
+    pub fn of_cgroup(cg: &Path) -> io::Result<Self> {
+        let cpu = cgroup::cpu_stat(cg)?;
+        let io = cgroup::io_stat(cg);
+        Ok(Counters {
+            cpu_usage_usec: cpu.usage_usec,
+            cpu_user_usec: cpu.user_usec,
+            cpu_system_usec: cpu.system_usec,
+            cpu_throttled_usec: cpu.throttled_usec,
+            io_read_bytes: io.rbytes,
+            io_write_bytes: io.wbytes,
+            io_read_ops: io.rios,
+            io_write_ops: io.wios,
+            oom_kills: cgroup::oom_kills(cg).unwrap_or(0),
+            ..Default::default()
+        })
+    }
 }
 
 /// The last time a running agent read a sandbox's counters.

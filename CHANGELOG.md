@@ -5,6 +5,48 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may
 change the ledger format, flags and metric names.
 
+## [Unreleased]
+
+### Upgrade notes
+
+- **`billing.minimum_secs` applies to a sandbox's first run.** It used to go to
+  its earliest interval, whatever that was. A VM restored or started paused has
+  an empty running interval first, was charged the minimum for it, and then paid
+  for its real run on top. A sandbox that only held a snapshot has no minimum
+  any more. If you set `minimum_secs`, some past costs go down, and
+  `serve --state` counts its ledger once more from the start.
+- A `snapshot` event with only `snapshot_object_bytes` (`notify <id> snapshot
+  --object-bytes N`) no longer changes the state of a running VM. To say that a
+  VM was snapshotted straight to object storage, send `pause` first.
+
+### Added
+
+- Flag `missed_resume`: with `agent_restart`, a paused VM went on running at some
+  point while the agent was down.
+- `mvmeter fleet cost` says so when the window is recent enough for running
+  sandboxes to be missing from it.
+
+### Fixed
+
+- A report that a snapshot was uploaded, or its uploaded copy deleted, no longer
+  turns a running VM into a snapshotted one, which cost nothing for compute and
+  memory until its next resume, restore or stop.
+- Cloud Hypervisor: a VMM that died while the agent was down, and whose cgroup is
+  gone, is no longer metered as running. The agent looks for a process that has
+  the VM's event file open.
+- A VM restored under the same ID while the agent was down no longer keeps paying
+  for the uploaded copy of its snapshot.
+- A VM resumed over the API while the agent was down goes on as running, not
+  paused, if its guest used CPU meanwhile.
+- A crash just after a rollover, pause or snapshot no longer loses the state of
+  the sandbox and the snapshot it holds.
+- A second run in the same cgroup (a pod's sandbox recreated, a run too short to
+  be seen) no longer counts the CPU and IO of the runs before it again.
+- A snapshot that grows or shrinks on the node by 10% (and 1 MiB) gets a new
+  interval, instead of being billed at its largest size until the next rollover.
+- Snapshot paths reported before the files are written are looked for again for
+  5 minutes, instead of never being priced.
+
 ## [0.3.1] - 2026-12-22
 
 ### Fixed

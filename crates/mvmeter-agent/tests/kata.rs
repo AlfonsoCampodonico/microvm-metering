@@ -254,3 +254,36 @@ fn runtime_class_lookups_survive_a_failing_api_server() {
     // Kept, without asking again (the server is gone).
     assert_eq!(client.handler_of("secure").as_deref(), Some("kata-fc"));
 }
+
+#[test]
+fn a_second_run_in_the_same_pod_cgroup_counts_only_its_own_cpu() {
+    let root = tempfile::tempdir().unwrap();
+    let w = KataWatcher::new(root.path(), vec![]).unwrap();
+    let pods = w.pod_sender();
+    let rx = events(w);
+    pods.send(PodUpdate::Upsert(Box::new(info(UID, "kata-fc"))));
+    let cg = root.path().join(systemd_dir(UID));
+    fs::create_dir(&cg).unwrap();
+    let mut c = Collector::new("node-1", "kata");
+    let mut cpu = vec![];
+    // The second VM has used 2 s before the agent looks.
+    for (populated, usage) in [
+        (true, 1_000_000),
+        (false, 9_000_000),
+        (true, 11_000_000),
+        (false, 12_000_000),
+    ] {
+        write_cgroup(&cg, populated, usage);
+        let ev = recv(&rx);
+        cpu.extend(c.handle(&ev).map(|i| i.resources.cpu_usage_usec));
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(cpu, [9_000_000, 3_000_000]);
+    // A third one came and went between two looks.
+    write_cgroup(&cg, false, 12_500_000);
+    let (start, stop) = (recv(&rx), recv(&rx));
+    assert!(start.missed_start);
+    c.handle(&start);
+    let i = c.handle(&stop).unwrap();
+    assert_eq!(i.resources.cpu_usage_usec, 500_000);
+}

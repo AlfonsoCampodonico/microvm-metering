@@ -38,7 +38,7 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask, Watches};
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter, SandboxMeta},
     cgroup,
-    checkpoint::inode,
+    checkpoint::{inode, Counters},
     kube::{Client, WatchEnd, WatchEvent},
     now_ms,
     pod::{PodInfo, PodPolicy},
@@ -134,6 +134,8 @@ struct Waiting {
     partial: bool,
     missed: bool,
     stop_ms: Option<u64>,
+    /// What earlier runs in this cgroup used.
+    counted: Counters,
     /// Said on stderr that it is taking long.
     warned: bool,
 }
@@ -151,7 +153,8 @@ struct Watched {
     /// later that it should be (its RuntimeClass could not be read).
     skipped: Option<Waiting>,
     ino: Option<u64>,
-    metered_usec: u64,
+    /// Counters already accounted for by an earlier run.
+    metered: Counters,
 }
 
 pub struct KataWatcher {
@@ -278,7 +281,7 @@ impl KataWatcher {
                 started: false,
                 waiting: None,
                 skipped: None,
-                metered_usec: 0,
+                metered: Counters::default(),
             },
         );
         self.refresh(&wd, initial);
@@ -324,6 +327,7 @@ impl KataWatcher {
             missed_start: missed,
             meta,
             snapshot: None,
+            counted: None,
         });
     }
 
@@ -346,13 +350,14 @@ impl KataWatcher {
                     partial: initial,
                     missed: false,
                     stop_ms: None,
+                    counted: w.metered,
                     warned: false,
                 });
                 self.resolve(&mut w);
             }
             (true, false) => {
                 w.running = false;
-                w.metered_usec = cgroup::cpu_usage_usec(&w.path).unwrap_or(w.metered_usec);
+                w.metered = Counters::of_cgroup(&w.path).unwrap_or(w.metered);
                 if w.started {
                     self.push(&w, LifecycleKind::Stop, now, false, false);
                     w.started = false;
@@ -362,19 +367,20 @@ impl KataWatcher {
             }
             (false, false) => {
                 // A run that began and ended between two looks.
-                let usage = cgroup::cpu_usage_usec(&w.path).unwrap_or(0);
-                if usage > w.metered_usec {
+                let usage = Counters::of_cgroup(&w.path).unwrap_or_default();
+                if usage.cpu_usage_usec > w.metered.cpu_usage_usec {
                     if !initial {
                         w.waiting = Some(Waiting {
                             start_ms: now,
                             partial: false,
                             missed: true,
                             stop_ms: Some(now),
+                            counted: w.metered,
                             warned: false,
                         });
                         self.resolve(&mut w);
                     }
-                    w.metered_usec = usage;
+                    w.metered = usage;
                 }
             }
             (true, true) => {}
@@ -403,6 +409,9 @@ impl KataWatcher {
             wait.partial,
             wait.missed,
         );
+        if let Some(start) = self.pending.back_mut() {
+            start.counted = Some(Box::new(wait.counted));
+        }
         match wait.stop_ms {
             Some(at) => self.push(w, LifecycleKind::Stop, at, false, false),
             None => w.started = true,

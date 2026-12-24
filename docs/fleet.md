@@ -163,6 +163,11 @@ overcommitted rather than given negative idle cost. Nodes that sent
 intervals but never answered `/v1/node` are listed, since their idle
 capacity is unknown.
 
+A sandbox reaches the ledger when its interval closes: at a lifecycle event, or
+at the agent's `--rollover` (1 hour by default). In a window that ends now, what
+is still running can be missing for up to that long and counts as idle capacity
+meanwhile. End the window an hour or more ago for figures that no longer move.
+
 Pools are spread fleet-wide over the window. Per-node spreading (a tenant
 pays only for idle capacity on nodes it ran on) is a possible next step.
 

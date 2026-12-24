@@ -31,7 +31,7 @@ impl StateFile {
             path: path.to_path_buf(),
             // Through text, so it compares equal to what is read back.
             config: serde_json::from_str(
-                &json!({ "version": 1, "model": model, "labels": labels }).to_string(),
+                &json!({ "version": 2, "model": model, "labels": labels }).to_string(),
             )
             .unwrap_or_default(),
             saved: None,

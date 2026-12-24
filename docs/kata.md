@@ -163,5 +163,7 @@ work for trying it on one node.
   errors. Cgroup timing does not depend on the API: pods that start during an
   outage are metered from their real start once it is over. A RuntimeClass
   lookup that fails is retried, not taken as "not Kata".
+- **Recreated sandboxes.** When kubelet starts a new sandbox in the same pod
+  cgroup, each run counts only the CPU and IO it used itself.
 - **Short pods.** A pod that starts and stops between two looks is still
   metered (`missed_start`), as for Firecracker.

@@ -63,7 +63,15 @@ pub struct Hold {
     pub bytes: u64,
     /// Bytes in object storage, as last reported.
     pub object_bytes: u64,
+    /// Looks at `paths` that found none of them, since the last one was
+    /// added. `None` once one was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub misses: Option<u32>,
 }
+
+/// How often paths that were never there are looked for (every 30 s) before
+/// they are given up. A snapshot may be reported while it is being written.
+const MAX_MISSES: u32 = 10;
 
 impl Hold {
     /// Fold in a new snapshot of the same sandbox (e.g. a diff on top of a
@@ -72,6 +80,7 @@ impl Hold {
         for p in &r.paths {
             if !self.paths.contains(p) {
                 self.paths.push(p.clone());
+                self.misses = Some(0);
             }
         }
         if let Some(b) = r.bytes {
@@ -95,8 +104,8 @@ impl Hold {
         (self.bytes, self.object_bytes)
     }
 
-    /// Measure the node part again; once none of its paths exists, the node
-    /// part is gone for good. Returns whether anything is still held.
+    /// Measure the node part again; once none of its paths exists any more,
+    /// the node part is gone for good. Paths not there yet get a few looks. Returns whether anything is still held.
     pub fn refresh(&mut self) -> bool {
         if self.watched() {
             self.set_measured(allocated_bytes(&self.paths));
@@ -116,8 +125,16 @@ impl Hold {
     /// Store a measurement of `paths` ([`allocated_bytes`]).
     pub fn set_measured(&mut self, bytes: Option<u64>) {
         match bytes {
-            Some(n) => self.bytes = n,
+            Some(n) => {
+                self.bytes = n;
+                self.misses = None;
+            }
+            None if self.misses.is_some_and(|n| n + 1 < MAX_MISSES) => {
+                self.misses = self.misses.map(|n| n + 1);
+                self.bytes = 0;
+            }
             None => {
+                self.misses = None;
                 self.paths.clear();
                 self.bytes = 0;
             }
@@ -307,7 +324,7 @@ mod tests {
         let mut h = Hold {
             paths: vec![mem],
             bytes: 7,
-            object_bytes: 0,
+            ..Default::default()
         };
         assert_eq!(h.refresh_by(Instant::now()), None);
         assert_eq!(h.bytes, 7, "the last known size stands");

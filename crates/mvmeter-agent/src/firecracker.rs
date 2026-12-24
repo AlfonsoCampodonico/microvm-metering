@@ -25,7 +25,7 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use crate::{
     adapter::{LifecycleEvent, LifecycleKind, RuntimeAdapter},
     cgroup,
-    checkpoint::inode,
+    checkpoint::{inode, Counters},
     now_ms,
 };
 
@@ -39,8 +39,8 @@ struct Watched {
     running: bool,
     /// The cgroup freezer has stopped every task (reported as a pause).
     frozen: bool,
-    /// cgroup CPU time already accounted for by a closed interval.
-    metered_usec: u64,
+    /// Counters already accounted for by a closed interval.
+    metered: Counters,
 }
 
 pub struct CgroupWatcher {
@@ -142,7 +142,7 @@ impl CgroupWatcher {
                 path,
                 running: false,
                 frozen: false,
-                metered_usec: 0,
+                metered: Counters::default(),
             },
         );
         self.refresh(&wd, partial);
@@ -171,6 +171,7 @@ impl CgroupWatcher {
             missed_start,
             meta: None,
             snapshot: None,
+            counted: None,
         };
         match (w.running, populated) {
             (false, true) => {
@@ -188,20 +189,22 @@ impl CgroupWatcher {
                     .push_back(event(LifecycleKind::Stop, false, false));
                 w.running = false;
                 w.frozen = false;
-                w.metered_usec = cgroup::cpu_usage_usec(&w.path).unwrap_or(w.metered_usec);
+                w.metered = Counters::of_cgroup(&w.path).unwrap_or(w.metered);
             }
             (false, false) => {
                 // A run that started and ended between two looks (or before
                 // the watch existed). Meter it rather than drop it.
-                let usage = cgroup::cpu_usage_usec(&w.path).unwrap_or(0);
-                if usage > w.metered_usec {
+                let usage = Counters::of_cgroup(&w.path).unwrap_or_default();
+                if usage.cpu_usage_usec > w.metered.cpu_usage_usec {
                     if !initial_scan {
-                        self.pending
-                            .push_back(event(LifecycleKind::Start, false, true));
+                        self.pending.push_back(LifecycleEvent {
+                            counted: Some(Box::new(w.metered)),
+                            ..event(LifecycleKind::Start, false, true)
+                        });
                         self.pending
                             .push_back(event(LifecycleKind::Stop, false, false));
                     }
-                    w.metered_usec = usage;
+                    w.metered = usage;
                 }
             }
             (true, true) => {
@@ -235,6 +238,7 @@ impl CgroupWatcher {
                     missed_start: false,
                     meta: None,
                     snapshot: None,
+                    counted: None,
                 });
             }
         }

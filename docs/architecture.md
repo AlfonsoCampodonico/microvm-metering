@@ -39,7 +39,11 @@ sandbox ID and its cgroup. Everything runtime-specific lives here.
   `vm.snapshotted` and `vm.restored` split the interval; `vm.shutdown`,
   `vm.deleted` and `vmm.shutdown` are stop. Event offsets are anchored to
   wall-clock time with the file's mtime. Cloud Hypervisor creates no cgroup,
-  so the orchestrator places each VMM in `<ch-cgroup-root>/<id>`.
+  so the orchestrator places each VMM in `<ch-cgroup-root>/<id>`. At startup a
+  VM whose cgroup is missing counts as running only if some process has its event
+  file open for writing, as its VMM does all its life. That takes the host's PID
+  namespace and root; without them the VM counts as running unless the host has
+  rebooted since the file was written.
 - *Kata (implemented).* One sandbox per Kubernetes pod. Start and stop come
   from kubelet's pod cgroup (inotify on `populated`); the pod list and watch
   for the node says which pods run under a Kata RuntimeClass, who they belong
@@ -65,6 +69,7 @@ cases are kept, not dropped, and flagged:
 | `agent_shutdown` | Interval closed because the agent stopped |
 | `agent_restart` | The time the agent was down, metered from the checkpoint; memory peaks are not known for it |
 | `missed_stop` | With `agent_restart`: the sandbox stopped while the agent was down; CPU is complete, wall time is not |
+| `missed_resume` | With `agent_restart`: a paused VM was resumed at some point while the agent was down. The gap stays in the state it was last seen in |
 | `mem_peak_lifetime` | The cgroup's `memory.peak` could not be reset, so the peak covers the sandbox's whole life, not just this interval |
 | `alloc_unknown` | No vCPU or memory size was known (no sidecar and no cgroup limits), so that part of the interval costs 0 |
 | `identity_missing` | Kata: the pod carries no tenant annotation or label |
@@ -78,7 +83,10 @@ The agent keeps a checkpoint of what is open, `<ledger>.open.json` by default
 it holds the last counters read, the state, the cgroup and its inode, the
 identity and the adapter's metadata. It is rewritten within 2 seconds of any
 change and every 60 seconds otherwise, so it is there after a crash or a
-SIGKILL too.
+SIGKILL too. Before a rollover, a pause or a snapshot goes into the ledger, the
+checkpoint is written first, so a crash in between does not forget the state (on
+a node with more than 256 open sandboxes, a pause or snapshot waits for the next
+regular write).
 
 On SIGTERM or SIGINT (or when an adapter stops) the agent closes every open
 interval at one instant, flagged `agent_shutdown`, and writes the checkpoint a
@@ -91,7 +99,9 @@ The next run picks up from the checkpoint:
   state it was last seen in, flagged `agent_restart`. Its next interval
   starts where the gap ends and is not flagged `partial_start`, because
   nothing is missing. The state survives as well: a VM paused over the
-  Firecracker API before the restart stays paused.
+  Firecracker API before the restart stays paused, unless its guest clearly ran
+  meanwhile (user CPU time of a second and 1% of the gap or more): then it goes
+  on as running and the gap is flagged `missed_resume`.
 - A carried sandbox whose cgroup is still there but empty stopped while the
   agent was down: a zero-length interval with its remaining CPU and IO,
   flagged `agent_restart` and `missed_stop`.

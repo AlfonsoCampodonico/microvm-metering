@@ -108,6 +108,29 @@ struct Open {
     vmm_exited: bool,
 }
 
+impl Open {
+    /// Whether there are counters to split the interval at, if it needs any.
+    fn can_split(&self) -> bool {
+        self.vmm_exited || cgroup::cpu_stat(&self.cgroup).is_ok()
+    }
+}
+
+/// Whether a snapshot's size on the node changed enough (10% and 1 MiB) for
+/// a new interval. Less is billed at the largest size until the next one.
+fn resized(from: u64, to: u64) -> bool {
+    let by = from.abs_diff(to);
+    from > 0 && to > 0 && by >= 1 << 20 && by >= from.max(to) / 10
+}
+
+/// Whether a paused VM that used this much between two readings must have
+/// run: a second of user time, and 1% of the wall time. Guest code is user
+/// time; what a VMM does for a paused guest, like writing its memory to a
+/// snapshot, is nearly all system time.
+fn guest_ran(b: &Sample, e: &Sample, wall_ms: u64) -> bool {
+    let user = e.cpu.user_usec.saturating_sub(b.cpu.user_usec);
+    user >= 1_000_000 && user >= wall_ms * 10
+}
+
 /// Idle sampler settings (see [`Collector::with_idle_sampler`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleSampler {
@@ -295,6 +318,14 @@ impl Collector {
         self.open.len()
     }
 
+    /// Whether the sandbox is open and not running: a state its cgroup does
+    /// not show, so only the checkpoint can tell the next run.
+    pub fn open_not_running(&self, id: &str) -> bool {
+        self.open
+            .get(id)
+            .is_some_and(|o| o.state != SandboxState::Running)
+    }
+
     /// Intervals the last events closed on top of the ones
     /// [`Collector::handle`] returned (it returns the first of each event).
     pub fn take_extra(&mut self) -> Vec<UsageInterval> {
@@ -360,10 +391,12 @@ impl Collector {
                 // VMM under the same ID is its restore.
                 let closed = self.close(ev);
                 let snapshot_gap = self.carried_snapshot_gap(&ev.sandbox_id, ev.at_ms);
+                let new_vmm =
+                    !ev.partial_start || snapshot_gap.is_some() || self.replaced_while_down(ev);
                 // A new VMM, unless this is the agent catching up with one
-                // that was already running (and not restored from a
-                // snapshot while the agent was down).
-                if !ev.partial_start || snapshot_gap.is_some() {
+                // that was already running (and not started or restored
+                // from a snapshot while the agent was down).
+                if new_vmm {
                     self.release_unwatched(&ev.sandbox_id);
                 }
                 self.nets.remove(&ev.sandbox_id);
@@ -392,6 +425,15 @@ impl Collector {
             Snapshot => {
                 let changed = self.take_snapshot(ev);
                 let id = &ev.sandbox_id;
+                // A size in object storage and nothing else is a report on
+                // a snapshot taken earlier (uploaded, or that copy deleted)
+                // if the VM runs, since a running VM can't be snapshotted.
+                // A size of 0 never says that one was taken.
+                let report = ev
+                    .snapshot
+                    .as_ref()
+                    .filter(|s| s.paths.is_empty())
+                    .and_then(|s| s.bytes);
                 match self.open.get(id).map(|o| o.state) {
                     // Nothing running under this ID: a snapshot of its own
                     // (e.g. a checkpoint kept to fork from), or one reported
@@ -404,8 +446,16 @@ impl Collector {
                         None
                     }
                     // Another snapshot while snapshotted (a diff, an upload,
-                    // a deleted copy): a new interval at the new size.
-                    Some(SandboxState::Snapshotted) if changed => {
+                    // a deleted copy), or only news of one: a new interval
+                    // at the new size, in the same state.
+                    Some(state)
+                        if state == SandboxState::Snapshotted && changed
+                            || state == SandboxState::Running && report.is_some()
+                            || report == Some(0) =>
+                    {
+                        if !changed {
+                            return None;
+                        }
                         let closed = self.rollover(id, ev.at_ms);
                         if self.holds.get(id).is_some_and(Hold::is_empty) {
                             self.holds.remove(id);
@@ -557,6 +607,10 @@ impl Collector {
         run_start_ms: Option<u64>,
     ) {
         let (bytes, object_bytes) = self.holds.get(id).map_or((0, 0), Hold::sizes);
+        let mut flags = vec!["vmm_exited".to_string()];
+        if bytes + object_bytes == 0 {
+            flags.push("snapshot_size_unknown".into());
+        }
         self.open.insert(
             id.to_string(),
             Open {
@@ -578,7 +632,7 @@ impl Collector {
                 fresh_cgroup: false,
                 taps: vec![],
                 netns: None,
-                flags: vec!["vmm_exited".into()],
+                flags,
                 idle: None,
                 snapshot_bytes: bytes,
                 snapshot_object_bytes: object_bytes,
@@ -603,6 +657,7 @@ impl Collector {
             missed_start: false,
             meta: None,
             snapshot: None,
+            counted: None,
         };
         let run_start = Some(o.run_start_ms.unwrap_or(o.start_ms));
         let closed = self.close(&ev);
@@ -629,7 +684,7 @@ impl Collector {
             .iter()
             .filter(|(_, o)| now_ms.saturating_sub(o.start_ms) >= every_ms)
             // Without counters there is nothing to split; its stop is near.
-            .filter(|(_, o)| o.vmm_exited || cgroup::cpu_stat(&o.cgroup).is_ok())
+            .filter(|(_, o)| o.can_split())
             .map(|(id, _)| id.clone())
             .collect();
         ids.sort();
@@ -674,6 +729,10 @@ impl Collector {
             let (bytes, watched) = (self.holds[&id].bytes, self.holds[&id].watched());
             if watched {
                 if let Some(o) = self.open.get_mut(&id) {
+                    if resized(o.snapshot_bytes, bytes) && o.can_split() {
+                        out.extend(self.rollover(&id, now_ms));
+                        continue;
+                    }
                     o.snapshot_bytes = o.snapshot_bytes.max(bytes);
                     if o.snapshot_bytes > 0 {
                         o.flags.retain(|f| f != "snapshot_size_unknown");
@@ -806,6 +865,7 @@ impl Collector {
                 missed_start: false,
                 meta: None,
                 snapshot: None,
+                counted: None,
             };
             let Some((mut i, c)) = self.close_full(&ev) else {
                 continue;
@@ -819,6 +879,17 @@ impl Collector {
         }
         carry.extend(self.carried.drain().map(|(_, c)| c));
         (closed, carry)
+    }
+
+    /// Whether `ev`, a VMM found running at startup, is not the one the
+    /// previous run was metering under the same ID.
+    fn replaced_while_down(&self, ev: &LifecycleEvent) -> bool {
+        self.carried.get(&ev.sandbox_id).is_some_and(|c| {
+            c.cgroup != ev.cgroup_path
+                || !c.same_cgroup()
+                || cgroup::cpu_usage_usec(&ev.cgroup_path)
+                    .is_ok_and(|u| u < c.counters.cpu_usage_usec)
+        })
     }
 
     /// Emit the interval for the time the agent was down, if `ev` (a
@@ -841,7 +912,18 @@ impl Collector {
         // The cgroup can't tell that a VM is paused, unless its freezer was
         // used. Cloud Hypervisor's own event log says it, in the next event.
         let thawed = c.frozen && !cgroup::frozen(&open.cgroup).unwrap_or(true);
-        if c.state != SandboxState::Running && !thawed && self.runtime != "cloud-hypervisor" {
+        let has_log = self.runtime == "cloud-hypervisor";
+        // Resumed over the API with nobody listening. When is unknown, so
+        // the gap stays in the state it was last seen in, and says so.
+        let missed_resume = c.state != SandboxState::Running
+            && !thawed
+            && !has_log
+            && guest_ran(
+                &Sample::from_counters(&c.counters),
+                &open.base,
+                ev.at_ms - c.at_ms,
+            );
+        if c.state != SandboxState::Running && !thawed && !has_log && !missed_resume {
             open.state = c.state;
             open.idle = None;
             if c.state == SandboxState::Snapshotted
@@ -856,7 +938,10 @@ impl Collector {
         }
         let end = open.base;
         let next = open.state;
-        let gap = self.gap_interval(c, end, ev.at_ms, "agent_restart");
+        let mut gap = self.gap_interval(c, end, ev.at_ms, "agent_restart");
+        if missed_resume {
+            gap.flags.push("missed_resume".into());
+        }
         if next == gap.state {
             if let Some(o) = self.open.get_mut(&ev.sandbox_id) {
                 o.run_start_ms = Some(gap.run_start());
@@ -1010,13 +1095,15 @@ impl Collector {
         let sidecar = self.sidecar(&ev.sandbox_id, fresh);
         let taps = sidecar.all_taps();
         let netns = sidecar.netns.clone();
-        // A missed run sits in a fresh cgroup: its baseline is zero. So
-        // does a start the adapter saw from the cgroup's creation.
+        // The counters of a missed run began at zero, or where the runs
+        // before it in the same cgroup ended. So did those of a start in a
+        // cgroup the adapter saw created.
         let fresh_start = ev.kind == LifecycleKind::Start
             && !ev.partial_start
             && ev.meta.as_ref().is_some_and(|m| m.cgroup_fresh);
+        let counted = ev.counted.as_deref().copied().unwrap_or_default();
         let sample = if ev.missed_start || fresh_start {
-            Sample::default()
+            Sample::from_counters(&counted)
         } else {
             self.sample(
                 &ev.sandbox_id,
@@ -1071,7 +1158,8 @@ impl Collector {
         if alloc_unknown(state, vcpus, mem_bytes) {
             flags.push("alloc_unknown".into());
         }
-        let fresh_cgroup = ev.kind == LifecycleKind::Start && !ev.partial_start;
+        let fresh_cgroup =
+            ev.kind == LifecycleKind::Start && !ev.partial_start && counted.cpu_usage_usec == 0;
         let idle = match (self.idle, state) {
             (Some(s), SandboxState::Running) => IdleTracker::new(
                 vcpus,

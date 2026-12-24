@@ -253,7 +253,7 @@ pub fn run(
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print_cost(&report);
+                print_cost(&report, now);
             }
             Ok(())
         }
@@ -489,7 +489,10 @@ fn money(v: f64) -> String {
     format!("{v:.4}")
 }
 
-fn print_cost(r: &FleetReport) {
+/// The agent's default `--rollover`.
+const ROLLOVER_MS: u64 = 3_600_000;
+
+fn print_cost(r: &FleetReport, now_ms: u64) {
     println!(
         "{} to {}, by {}, in {}",
         fmt_time(r.from_ms),
@@ -532,6 +535,12 @@ fn print_cost(r: &FleetReport) {
         money(r.capacity()),
         r.nodes.len()
     );
+    if r.to_ms.saturating_add(ROLLOVER_MS) > now_ms && r.totals.idle_capacity > 0.0 {
+        println!(
+            "note: sandboxes still running since the agents' last rollover (1 h by default) are \
+             not in yet; their share of the node counts as idle capacity"
+        );
+    }
     for n in r.nodes.iter().filter(|n| n.idle() < 0.0) {
         println!(
             "warning: {} is overcommitted by {} (more allocated than it has)",
