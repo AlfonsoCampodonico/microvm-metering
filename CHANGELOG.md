@@ -7,6 +7,8 @@ change the ledger format, flags and metric names.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Upgrade notes
 
 - **`billing.minimum_secs` applies to a sandbox's first run.** It used to go to
@@ -224,6 +226,7 @@ RuntimeClass.
   model tokens and ledger health.
 - kind end-to-end script `deploy/e2e/kind-e2e.sh`.
 
+[0.4.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.4.0
 [0.3.1]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.3.1
 [0.3.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.3.0
 [0.2.0]: https://github.com/AlfonsoCampodonico/microvm-metering/tree/v0.2.0
