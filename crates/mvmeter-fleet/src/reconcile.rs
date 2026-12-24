@@ -131,7 +131,7 @@ impl Reconciliation {
 }
 
 fn pct(metered: f64, billed: f64) -> Option<f64> {
-    (billed > 0.0).then(|| (metered - billed) / billed * 100.0)
+    (billed > 0.0).then_some((metered - billed) / billed * 100.0)
 }
 
 /// Match bill lines to nodes by node name or instance ID.
